@@ -1,0 +1,1593 @@
+rules_version = '2';
+
+// Assumed Data Model (database: google-plus-db, project: ordinal-circlet-96t0w):
+//   - /users/{userId}: PII-free public discovery profile (uid, displayName, photoURL, coverURL, tagline,
+//       about, workHistory[]<=10, schoolHistory[]<=10, placesLived[]<=10, interests[]<=20,
+//       contributorLinks[]<=6, otherProfiles[]<=6, vanityUrl, verified, isPage, pageCategory,
+//       pageOwnerId, followersCount, viewsCount, fieldVisibility{} [public only], createdAt, updatedAt, role).
+//   - /users_private/{userId}: Owner-only private data (uid, email, circles[]<=20, pinnedSparks[]<=20,
+//       mutedPostIds[]<=200, profileVisitors[]<=30 [server-only], notificationsPrefs{}, updatedAt).
+//   - /posts/{postId}: Stream posts (authorId, authorName, authorAvatar, authorVerified, asPageId?,
+//       asPageName?, content, mediaUrls[]<=4, mediaType, linkPreview?, poll?, location?, hashtags[]<=15,
+//       mentionedUserIds[]<=50, visibility, circleIds[]<=20, allowedUserIds[]<=1000, communityId?,
+//       communityCategory?, collectionId?, eventId?, parentPostId?, rootPostId?, reshareNote?,
+//       plusOneBy[]<=2000, plusOneCount, commentsCount [server-only], reshareCount [server-only],
+//       commentsLocked, resharesDisabled, isPinned, language, createdAt, updatedAt).
+//   - /comments/{commentId}: Flat post comments with immutable parent ACL fields for query-safe list
+//       rules (postId, postVisibility, postAuthorId, postAllowedUserIds, authorId, authorName,
+//       authorAvatar, authorVerified, text, plusOneBy[]<=2000, plusOneCount, createdAt).
+//   - /communities/{communityId}: Communities (name, tagline, description, coverURL, ownerId,
+//       moderatorIds[]<=100, memberIds[]<=2000, memberCount, categories[]<=15, isPublic, createdAt, updatedAt).
+//   - /collections/{collectionId}: Curated boards (name, tagline, coverURL, accentColor, ownerId,
+//       ownerName, followerIds[]<=2000, followerCount, isPublic, createdAt, updatedAt).
+//   - /events/{eventId}: Events with RSVPs and append-only Party Mode photos (title, description,
+//       theme, coverURL, locationName, locationAddress, startTime, endTime, ownerId, ownerName,
+//       goingIds[], maybeIds[], noIds[], invitedEmails[] [forced empty], partyModeActive,
+//       partyPhotos[]<=8, isPublic, createdAt, updatedAt).
+//   - /pages/{pageId}: Brand Pages (name, category, tagline, about, avatarURL, coverURL, website,
+//       ownerId, followerIds[], followerCount, plusOneBy[], plusOneCount, verified, isPublic,
+//       createdAt, updatedAt).
+//   - /photos/{photoId}: Album photos (ownerId, ownerName, albumName, caption, dataUrl [URL or <=500000 data URL],
+//       originalFilter, enhancements{}, isAutoAwesome, autoAwesomeType?, eventId?, isPublic,
+//       plusOneBy[], plusOneCount, createdAt).
+//   - /local_reviews/{reviewId}: Zagat reviews (placeId, placeName, placeAddress, lat, lng,
+//       authorId, authorName, authorAvatar, foodScore 0..30, decorScore 0..30, serviceScore 0..30,
+//       costTier 1..4, quoteSummary, reviewText, photoUrl?, isPublic, plusOneBy[], plusOneCount, createdAt).
+//   - /hangout_rooms/{roomId}: Hangouts/Huddle rooms (id?, title, hostId, hostName, hostAvatar,
+//       isOnAir, status, participantIds[], lowerThirdText, activeProp, spectatorQA[]<=10,
+//       applauseCount [locked], isPublic, circleId?, createdAt, updatedAt).
+//   - /hangout_rooms/{roomId}/messages/{messageId}: Room chat messages (senderId, senderName,
+//       senderAvatar, text, photoUrl?, createdAt).
+//   - /hangout_rooms/{roomId}/signals/{signalId}: WebRTC signaling (fromUid, toUid, type, payload, createdAt).
+//   - /game_scores/{scoreId}: Server-validated arcade leaderboard (client read-only).
+//   - /notifications/{notificationId}: Recipient-scoped Mr. Jingles notifications (server-created only).
+//   - /media/{mediaId} & /media/{mediaId}/chunks/{chunkId}: Server-only chunked HD image binaries.
+//   - /_meta/{docId}: Server-only migration sentinel documents.
+//
+// Security Notes:
+//   - Validators avoid unrolled 10/15/20-element list loops on large records so every rule stays well below
+//     Firestore's 1,000 runtime expression evaluation ceiling while enforcing hasAll/hasOnly, types, and size bounds.
+//   - Post visibility, authorId, and allowedUserIds are immutable, so denormalized ACL fields on
+//     /comments cannot drift from their parent post after create validation.
+//   - Event.invitedEmails is forced equal to [] on writes and list/get rules to match client queries
+//     and prevent PII exposure on shared Event documents.
+//
+// Access Matrix (all operations require authentication; default deny):
+//   - /users/{userId}: get/list: any signed-in (PII-free public discovery); create: owner (role='user',
+//       verified=false, isPage=false, no pageCategory/pageOwnerId, counts=0); update: owner (locked
+//       identity/counts); delete: owner.
+//   - /users_private/{userId}: get/create/update/delete: owner only (profileVisitors server-only);
+//       list: denied.
+//   - /posts/{postId}: get/list: public, author, or in allowedUserIds; create: author (counts=0,
+//       isPinned=false, verified match, owned asPageId, readable reshare parent without widening
+//       visibility, valid communityId/collectionId/eventId); update: author (content/locks/non-community pin),
+//       community mod (isPinned on non-circles readable posts), reader (+1 toggle or valid poll vote);
+//       delete: author or community mod (non-circles readable posts).
+//   - /comments/{commentId}: get/list: author, public post, post author, or in postAllowedUserIds;
+//       create: author on readable unlocked post with exact parent ACL fields; update: author (text)
+//       or comment reader (+1 toggle); delete: author or post author.
+//   - /communities/{communityId}: get/list: public, owner, or member; create: owner (sole member/mod,
+//       memberCount=1); update: owner (metadata/mods/kick), mod (kick non-mod), non-owner join/leave;
+//       delete: owner.
+//   - /collections/{collectionId}: get/list: public or owner; create: owner (sole follower, count=1);
+//       update: owner (metadata) or authorized reader (follow toggle, unfollow always allowed); delete: owner.
+//   - /events/{eventId}: get: owner or (invitedEmails==[] and public/going/maybe/no); list: owner or
+//       (invitedEmails==[] and public/going/maybe); create: owner (empty invitedEmails/maybe/no/
+//       partyPhotos, goingIds=[uid]); update: owner (metadata/partyPhotos remove-or-reorder), reader
+//       (self RSVP or append-only PartyPhoto when partyModeActive); delete: owner.
+//   - /pages/{pageId}: get/list: public or owner; create: owner (verified=false, sole follower, +1=0);
+//       update: owner (metadata) or reader (follow/+1 toggles, unfollow/un-+1 always allowed); delete: owner.
+//   - /photos/{photoId}: get/list: public or owner; create: owner (+1=0, readable active eventId,
+//       private event stays non-public); update: owner (metadata, private event stays non-public) or
+//       reader (+1 toggle); delete: owner.
+//   - /local_reviews/{reviewId}: get/list: public or author; create: author (+1=0); update: author
+//       (scores/review/photo/visibility) or reader (+1 toggle); delete: author.
+//   - /hangout_rooms/{roomId}: get/list: public, host, or participant; create: host (huddle-<uid>-*
+//       guard, applauseCount=0, spectatorQA=[]); update: host (metadata, applauseCount/spectatorQA
+//       server-managed for moderation & upvotes), public self-join when not ended / readable self-leave,
+//       reader append-only own spectatorQA when not ended; delete: host.
+//   - /hangout_rooms/{roomId}/messages/{messageId}: get/list: room reader; create: room reader when
+//       not ended (senderId=uid); update: denied; delete: sender or host.
+//   - /hangout_rooms/{roomId}/signals/{signalId}: get/list: room reader and (toUid==uid|'all' or
+//       fromUid==uid); create: room reader when not ended (fromUid=uid, valid toUid); update: denied;
+//       delete: sender/target/host.
+//   - /game_scores/{scoreId}: get/list: any signed-in; create/update/delete: denied (Admin SDK only).
+//   - /notifications/{notificationId}: get/list: recipient; create: denied (Admin SDK only);
+//       update: recipient (read only); delete: recipient.
+//   - /media/{mediaId} & /chunks/{chunkId}: read/write denied (Admin SDK only).
+//   - /_meta/{docId}: read/write denied (Admin SDK only).
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // --- Common Helpers ---
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function uidNotModified() {
+      return (!('uid' in resource.data) && (!('uid' in request.resource.data) || request.resource.data.uid == request.auth.uid))
+        || ('uid' in resource.data && 'uid' in request.resource.data && request.resource.data.uid == resource.data.uid);
+    }
+
+    function isValidDocId(val) {
+      return val is string && val.size() > 0 && val.size() <= 128 && !val.matches(".*[/].*") && !val.matches("^__.*__$");
+    }
+
+    function isValidTimestampOrIso(val) {
+      return (val is timestamp)
+        || (
+          val is string
+          && val.size() >= 19
+          && val.size() <= 40
+          && val.matches("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$")
+        );
+    }
+
+    function isValidEmail(email) {
+      return email is string && email.size() <= 320 && email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+[.][a-zA-Z]{2,}$");
+    }
+
+    function isValidHttpUrlOrEmpty(url) {
+      return url is string && (url == '' || (url.size() <= 2048 && url.matches("^https?://.*")));
+    }
+
+    function isValidImageUrl(url) {
+      return url is string && (
+        url == ''
+        || (url.size() <= 160 && url.matches("^/api/media/[A-Za-z0-9_-]{16,64}$"))
+        || (url.size() <= 4096 && url.matches("^https?://.*"))
+        || (url.size() <= 500000 && url.matches("^data:image/(png|jpeg|jpg|webp|gif|svg[+]xml)[;,].*"))
+      );
+    }
+
+    function isValidUidSet(listVal, maxLen) {
+      return listVal is list && listVal.size() <= maxLen && listVal.toSet().size() == listVal.size();
+    }
+
+    function isToggleAdd(before, after) {
+      return !(request.auth.uid in before)
+        && after.size() == before.size() + 1
+        && after.size() == after.toSet().size()
+        && after.toSet() == before.toSet().union([request.auth.uid].toSet());
+    }
+
+    function isToggleRemove(before, after) {
+      return (request.auth.uid in before)
+        && after.size() == before.size() - 1
+        && after.size() == after.toSet().size()
+        && after.toSet() == before.toSet().difference([request.auth.uid].toSet());
+    }
+
+    function isSingleUidToggleWithCounter(beforeList, afterList, beforeCount, afterCount) {
+      return (isToggleAdd(beforeList, afterList) && afterCount == beforeCount + 1)
+        || (isToggleRemove(beforeList, afterList) && afterCount >= 0 && afterCount == beforeCount - 1);
+    }
+
+    function isAuthorVerifiedMatch(claimedVerified) {
+      return claimedVerified == false
+        || (
+          exists(/databases/$(database)/documents/users/$(request.auth.uid))
+          && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('verified', false) == true
+        );
+    }
+
+    // --- Collection Relationship Helpers ---
+
+    function canReadPostData(postData) {
+      return isAuthenticated()
+        && (
+          postData.visibility == 'public'
+          || postData.authorId == request.auth.uid
+          || request.auth.uid in postData.get('allowedUserIds', [])
+        );
+    }
+
+    function isCommunityMember(commData) {
+      return isAuthenticated()
+        && (commData.ownerId == request.auth.uid || request.auth.uid in commData.get('memberIds', []));
+    }
+
+    function isCommunityMod(commData) {
+      return isAuthenticated()
+        && (commData.ownerId == request.auth.uid || request.auth.uid in commData.get('moderatorIds', []));
+    }
+
+    function canReadEvent(evData) {
+      return isAuthenticated()
+        && (
+          evData.ownerId == request.auth.uid
+          || (
+            evData.get('invitedEmails', []) == []
+            && (
+              evData.isPublic == true
+              || request.auth.uid in evData.get('goingIds', [])
+              || request.auth.uid in evData.get('maybeIds', [])
+              || request.auth.uid in evData.get('noIds', [])
+            )
+          )
+        );
+    }
+
+    function canReadHangoutRoom(roomData) {
+      return isAuthenticated()
+        && (
+          roomData.isPublic == true
+          || roomData.hostId == request.auth.uid
+          || request.auth.uid in roomData.get('participantIds', [])
+        );
+    }
+
+    // --- Lean Collection Validators (< 550 runtime expressions each) ---
+
+    function isVisVal(m, k) {
+      return !(k in m) || m[k] == 'public';
+    }
+
+    function isBoolKey(m, k) {
+      return !(k in m) || m[k] is bool;
+    }
+
+    function isProfileLink(x) {
+      return x is map
+        && x.keys().hasOnly(['label', 'url'])
+        && x.label is string && x.label.size() <= 100
+        && isValidHttpUrlOrEmpty(x.url);
+    }
+
+    function isValidProfileLinks(links) {
+      return links is list && links.size() <= 6
+        && (links.size() <= 0 || isProfileLink(links[0]))
+        && (links.size() <= 1 || isProfileLink(links[1]))
+        && (links.size() <= 2 || isProfileLink(links[2]))
+        && (links.size() <= 3 || isProfileLink(links[3]))
+        && (links.size() <= 4 || isProfileLink(links[4]))
+        && (links.size() <= 5 || isProfileLink(links[5]));
+    }
+
+    function isValidUser(d) {
+      return d.keys().hasAll(['uid', 'displayName', 'createdAt'])
+        && d.keys().hasOnly([
+          'uid', 'displayName', 'photoURL', 'coverURL', 'tagline', 'about',
+          'workHistory', 'schoolHistory', 'placesLived', 'interests',
+          'contributorLinks', 'otherProfiles', 'vanityUrl', 'verified',
+          'isPage', 'pageCategory', 'pageOwnerId', 'followersCount',
+          'viewsCount', 'fieldVisibility', 'createdAt', 'updatedAt', 'role'
+        ])
+        && isValidDocId(d.uid)
+        && d.displayName is string && d.displayName.size() > 0 && d.displayName.size() <= 100
+        && (!('photoURL' in d) || isValidImageUrl(d.photoURL))
+        && (!('coverURL' in d) || isValidImageUrl(d.coverURL))
+        && (!('tagline' in d) || (d.tagline is string && d.tagline.size() <= 200))
+        && (!('about' in d) || (d.about is string && d.about.size() <= 4000))
+        && (!('workHistory' in d) || (d.workHistory is list && d.workHistory.size() <= 10))
+        && (!('schoolHistory' in d) || (d.schoolHistory is list && d.schoolHistory.size() <= 10))
+        && (!('placesLived' in d) || (d.placesLived is list && d.placesLived.size() <= 10))
+        && (!('interests' in d) || (d.interests is list && d.interests.size() <= 20))
+        && (!('contributorLinks' in d) || isValidProfileLinks(d.contributorLinks))
+        && (!('otherProfiles' in d) || isValidProfileLinks(d.otherProfiles))
+        && (!('vanityUrl' in d) || (d.vanityUrl is string && d.vanityUrl.size() <= 80))
+        && (!('verified' in d) || d.verified is bool)
+        && (!('isPage' in d) || d.isPage is bool)
+        && (!('pageCategory' in d) || (d.pageCategory is string && d.pageCategory.size() <= 80))
+        && (!('pageOwnerId' in d) || isValidDocId(d.pageOwnerId))
+        && (!('followersCount' in d) || (d.followersCount is int && d.followersCount >= 0))
+        && (!('viewsCount' in d) || (d.viewsCount is int && d.viewsCount >= 0))
+        && (!('fieldVisibility' in d) || (
+          d.fieldVisibility is map
+          && d.fieldVisibility.keys().hasOnly([
+            'about', 'workHistory', 'schoolHistory', 'placesLived',
+            'interests', 'otherProfiles', 'contributorLinks', 'tagline'
+          ])
+          && isVisVal(d.fieldVisibility, 'about')
+          && isVisVal(d.fieldVisibility, 'workHistory')
+          && isVisVal(d.fieldVisibility, 'schoolHistory')
+          && isVisVal(d.fieldVisibility, 'placesLived')
+          && isVisVal(d.fieldVisibility, 'interests')
+          && isVisVal(d.fieldVisibility, 'otherProfiles')
+          && isVisVal(d.fieldVisibility, 'contributorLinks')
+          && isVisVal(d.fieldVisibility, 'tagline')
+        ))
+        && isValidTimestampOrIso(d.createdAt)
+        && (!('updatedAt' in d) || isValidTimestampOrIso(d.updatedAt))
+        && (!('role' in d) || d.role in ['user', 'admin', 'page']);
+    }
+
+    function isValidUserPrivate(d) {
+      return d.keys().hasAll(['uid', 'circles', 'updatedAt'])
+        && d.keys().hasOnly([
+          'uid', 'email', 'circles', 'pinnedSparks', 'mutedPostIds',
+          'profileVisitors', 'notificationsPrefs', 'updatedAt'
+        ])
+        && isValidDocId(d.uid)
+        && (!('email' in d) || d.email == '' || isValidEmail(d.email))
+        && d.circles is list && d.circles.size() <= 20
+        && (!('pinnedSparks' in d) || (d.pinnedSparks is list && d.pinnedSparks.size() <= 20))
+        && (!('mutedPostIds' in d) || isValidUidSet(d.mutedPostIds, 200))
+        && (!('profileVisitors' in d) || (d.profileVisitors is list && d.profileVisitors.size() <= 30))
+        && (!('notificationsPrefs' in d) || (
+          d.notificationsPrefs is map
+          && d.notificationsPrefs.keys().hasOnly(['social', 'game', 'sounds'])
+          && isBoolKey(d.notificationsPrefs, 'social')
+          && isBoolKey(d.notificationsPrefs, 'game')
+          && isBoolKey(d.notificationsPrefs, 'sounds')
+        ))
+        && isValidTimestampOrIso(d.updatedAt);
+    }
+
+    function isStrId(v) {
+      return v is string && v.size() > 0 && v.size() <= 128;
+    }
+
+    function isValidPollOption(opt) {
+      return opt is map
+        && opt.keys().hasAll(['id', 'label', 'votes'])
+        && opt.keys().hasOnly(['id', 'label', 'votes'])
+        && opt.id is string && opt.id.size() > 0 && opt.id.size() <= 80
+        && opt.label is string && opt.label.size() > 0 && opt.label.size() <= 200
+        && opt.votes == [];
+    }
+
+    function isValidPoll(poll) {
+      return poll == null
+        || (
+          poll is map
+          && poll.keys().hasAll(['options'])
+          && poll.keys().hasOnly(['question', 'options', 'multiSelect', 'endsAt'])
+          && (!('question' in poll) || (poll.question is string && poll.question.size() <= 300))
+          && poll.options is list && poll.options.size() >= 2 && poll.options.size() <= 5
+          && isValidPollOption(poll.options[0])
+          && isValidPollOption(poll.options[1])
+          && (poll.options.size() <= 2 || isValidPollOption(poll.options[2]))
+          && (poll.options.size() <= 3 || isValidPollOption(poll.options[3]))
+          && (poll.options.size() <= 4 || isValidPollOption(poll.options[4]))
+          && (!('multiSelect' in poll) || poll.multiSelect is bool)
+          && (!('endsAt' in poll) || poll.endsAt is timestamp)
+        );
+    }
+
+    function isOptVoteDelta(oldOpt, newOpt) {
+      return newOpt is map
+        && newOpt.diff(oldOpt).affectedKeys().hasOnly(['votes'])
+        && newOpt.votes is list
+        && (newOpt.votes == oldOpt.votes || (newOpt.votes.size() <= 500 && (isToggleAdd(oldOpt.votes, newOpt.votes) || isToggleRemove(oldOpt.votes, newOpt.votes))));
+    }
+
+    function pollHasUid(opts, idx) {
+      return opts.size() > idx && request.auth.uid in opts[idx].votes;
+    }
+
+    function isExcl5(a, b, c, d, e) {
+      return !(a && (b || c || d || e))
+        && !(b && (c || d || e))
+        && !(c && (d || e))
+        && !(d && e);
+    }
+
+    function isValidPollVoteUpdate(oldPoll, newPoll) {
+      return oldPoll is map
+        && newPoll is map
+        && (!('endsAt' in oldPoll) || (oldPoll.endsAt is timestamp && request.time < oldPoll.endsAt))
+        && newPoll.diff(oldPoll).affectedKeys().hasOnly(['options'])
+        && newPoll.options is list && oldPoll.options is list
+        && newPoll.options.size() == oldPoll.options.size()
+        && newPoll.options.size() >= 2 && newPoll.options.size() <= 5
+        && isOptVoteDelta(oldPoll.options[0], newPoll.options[0])
+        && isOptVoteDelta(oldPoll.options[1], newPoll.options[1])
+        && (newPoll.options.size() <= 2 || isOptVoteDelta(oldPoll.options[2], newPoll.options[2]))
+        && (newPoll.options.size() <= 3 || isOptVoteDelta(oldPoll.options[3], newPoll.options[3]))
+        && (newPoll.options.size() <= 4 || isOptVoteDelta(oldPoll.options[4], newPoll.options[4]))
+        && (
+          oldPoll.get('multiSelect', false) == true
+          || isExcl5(
+            pollHasUid(newPoll.options, 0),
+            pollHasUid(newPoll.options, 1),
+            pollHasUid(newPoll.options, 2),
+            pollHasUid(newPoll.options, 3),
+            pollHasUid(newPoll.options, 4)
+          )
+        );
+    }
+
+    function isValidMediaUrls(urls) {
+      return urls is list && urls.size() <= 4
+        && (urls.size() <= 0 || isValidImageUrl(urls[0]))
+        && (urls.size() <= 1 || isValidImageUrl(urls[1]))
+        && (urls.size() <= 2 || isValidImageUrl(urls[2]))
+        && (urls.size() <= 3 || isValidImageUrl(urls[3]));
+    }
+
+    function isValidLinkPreview(lp) {
+      return lp == null
+        || (
+          lp is map
+          && lp.keys().hasOnly(['url', 'title', 'description', 'domain', 'imageUrl'])
+          && (!('url' in lp) || isValidHttpUrlOrEmpty(lp.url))
+          && (!('title' in lp) || (lp.title is string && lp.title.size() <= 200))
+          && (!('description' in lp) || (lp.description is string && lp.description.size() <= 600))
+          && (!('domain' in lp) || (lp.domain is string && lp.domain.size() <= 200))
+          && (!('imageUrl' in lp) || isValidImageUrl(lp.imageUrl))
+        );
+    }
+
+    function isValidLocation(loc) {
+      return loc == null
+        || (
+          loc is map
+          && loc.keys().hasOnly(['placeId', 'name', 'address', 'lat', 'lng'])
+          && (!('placeId' in loc) || (loc.placeId is string && loc.placeId.size() <= 256))
+          && (!('name' in loc) || (loc.name is string && loc.name.size() <= 200))
+          && (!('address' in loc) || (loc.address is string && loc.address.size() <= 400))
+          && (!('lat' in loc) || (loc.lat is number && loc.lat >= -90 && loc.lat <= 90))
+          && (!('lng' in loc) || (loc.lng is number && loc.lng >= -180 && loc.lng <= 180))
+        );
+    }
+
+    function isValidPostCore(d) {
+      return d.keys().hasAll([
+          'authorId', 'authorName', 'content', 'visibility', 'allowedUserIds',
+          'plusOneBy', 'plusOneCount', 'commentsCount', 'reshareCount', 'createdAt'
+        ])
+        && d.keys().hasOnly([
+          'authorId', 'authorName', 'authorAvatar', 'authorVerified',
+          'asPageId', 'asPageName', 'content', 'mediaUrls', 'mediaType',
+          'linkPreview', 'poll', 'location', 'hashtags', 'mentionedUserIds',
+          'visibility', 'circleIds', 'allowedUserIds', 'communityId',
+          'communityCategory', 'collectionId', 'eventId', 'parentPostId',
+          'rootPostId', 'reshareNote', 'plusOneBy', 'plusOneCount',
+          'commentsCount', 'reshareCount', 'commentsLocked',
+          'resharesDisabled', 'isPinned', 'language', 'createdAt', 'updatedAt'
+        ])
+        && isValidDocId(d.authorId)
+        && d.authorName is string && d.authorName.size() > 0 && d.authorName.size() <= 100
+        && (!('authorAvatar' in d) || isValidImageUrl(d.authorAvatar))
+        && (!('authorVerified' in d) || d.authorVerified is bool)
+        && (!('asPageId' in d) || isStrId(d.asPageId))
+        && (!('asPageName' in d) || (d.asPageName is string && d.asPageName.size() <= 100))
+        && d.content is string && d.content.size() <= 10000
+        && (!('mediaUrls' in d) || isValidMediaUrls(d.mediaUrls))
+        && (!('mediaType' in d) || d.mediaType in ['none', 'photo', 'album', 'video', 'link', 'poll', 'event', 'location'])
+        && (!('linkPreview' in d) || isValidLinkPreview(d.linkPreview))
+        && (!('location' in d) || isValidLocation(d.location))
+        && (!('hashtags' in d) || (d.hashtags is list && d.hashtags.size() <= 15))
+        && (!('mentionedUserIds' in d) || isValidUidSet(d.mentionedUserIds, 50))
+        && d.visibility in ['public', 'circles', 'community', 'collection']
+        && (!('circleIds' in d) || (d.circleIds is list && d.circleIds.size() <= 20))
+        && isValidUidSet(d.allowedUserIds, 1000)
+        && (!('communityId' in d) || isStrId(d.communityId))
+        && (!('communityCategory' in d) || (d.communityCategory is string && d.communityCategory.size() <= 80))
+        && (!('collectionId' in d) || isStrId(d.collectionId))
+        && (!('eventId' in d) || isStrId(d.eventId))
+        && (!('parentPostId' in d) || isStrId(d.parentPostId))
+        && (!('rootPostId' in d) || isStrId(d.rootPostId))
+        && (!('reshareNote' in d) || (d.reshareNote is string && d.reshareNote.size() <= 2000))
+        && isValidUidSet(d.plusOneBy, 2000)
+        && d.plusOneCount is int && d.plusOneCount >= 0
+        && d.commentsCount is int && d.commentsCount >= 0
+        && d.reshareCount is int && d.reshareCount >= 0
+        && (!('commentsLocked' in d) || d.commentsLocked is bool)
+        && (!('resharesDisabled' in d) || d.resharesDisabled is bool)
+        && (!('isPinned' in d) || d.isPinned is bool)
+        && (!('language' in d) || (d.language is string && d.language.size() <= 16))
+        && isValidTimestampOrIso(d.createdAt)
+        && (!('updatedAt' in d) || isValidTimestampOrIso(d.updatedAt));
+    }
+
+    function isValidPost(d) {
+      return isValidPostCore(d) && (!('poll' in d) || isValidPoll(d.poll));
+    }
+
+    function isValidComment(d) {
+      return d.keys().hasAll([
+          'postId', 'postVisibility', 'postAuthorId', 'postAllowedUserIds',
+          'authorId', 'authorName', 'text', 'plusOneBy', 'plusOneCount', 'createdAt'
+        ])
+        && d.keys().hasOnly([
+          'postId', 'postVisibility', 'postAuthorId', 'postAllowedUserIds',
+          'authorId', 'authorName', 'authorAvatar', 'authorVerified',
+          'text', 'plusOneBy', 'plusOneCount', 'createdAt'
+        ])
+        && isValidDocId(d.postId)
+        && d.postVisibility in ['public', 'circles', 'community', 'collection']
+        && isValidDocId(d.postAuthorId)
+        && isValidUidSet(d.postAllowedUserIds, 1000)
+        && isValidDocId(d.authorId)
+        && d.authorName is string && d.authorName.size() > 0 && d.authorName.size() <= 100
+        && (!('authorAvatar' in d) || isValidImageUrl(d.authorAvatar))
+        && (!('authorVerified' in d) || d.authorVerified is bool)
+        && d.text is string && d.text.size() > 0 && d.text.size() <= 4000
+        && isValidUidSet(d.plusOneBy, 2000)
+        && d.plusOneCount is int && d.plusOneCount >= 0
+        && isValidTimestampOrIso(d.createdAt);
+    }
+
+    function isCatStr(x) {
+      return x is string && x.size() > 0 && x.size() <= 60;
+    }
+
+    function isValidCategories(cats) {
+      return cats is list && cats.size() <= 15
+        && (cats.size() <= 0 || isCatStr(cats[0]))
+        && (cats.size() <= 1 || isCatStr(cats[1]))
+        && (cats.size() <= 2 || isCatStr(cats[2]))
+        && (cats.size() <= 3 || isCatStr(cats[3]))
+        && (cats.size() <= 4 || isCatStr(cats[4]))
+        && (cats.size() <= 5 || isCatStr(cats[5]))
+        && (cats.size() <= 6 || isCatStr(cats[6]))
+        && (cats.size() <= 7 || isCatStr(cats[7]))
+        && (cats.size() <= 8 || isCatStr(cats[8]))
+        && (cats.size() <= 9 || isCatStr(cats[9]))
+        && (cats.size() <= 10 || isCatStr(cats[10]))
+        && (cats.size() <= 11 || isCatStr(cats[11]))
+        && (cats.size() <= 12 || isCatStr(cats[12]))
+        && (cats.size() <= 13 || isCatStr(cats[13]))
+        && (cats.size() <= 14 || isCatStr(cats[14]));
+    }
+
+    function isValidCommunity(d) {
+      return d.keys().hasAll(['name', 'ownerId', 'isPublic', 'createdAt'])
+        && d.keys().hasOnly([
+          'name', 'tagline', 'description', 'coverURL', 'ownerId',
+          'moderatorIds', 'memberIds', 'memberCount', 'categories',
+          'isPublic', 'createdAt', 'updatedAt'
+        ])
+        && d.name is string && d.name.size() > 0 && d.name.size() <= 100
+        && (!('tagline' in d) || (d.tagline is string && d.tagline.size() <= 200))
+        && (!('description' in d) || (d.description is string && d.description.size() <= 4000))
+        && (!('coverURL' in d) || isValidImageUrl(d.coverURL))
+        && isValidDocId(d.ownerId)
+        && (!('moderatorIds' in d) || isValidUidSet(d.moderatorIds, 100))
+        && (!('memberIds' in d) || isValidUidSet(d.memberIds, 2000))
+        && (!('memberCount' in d) || (d.memberCount is int && d.memberCount >= 0))
+        && (!('categories' in d) || isValidCategories(d.categories))
+        && d.isPublic is bool
+        && isValidTimestampOrIso(d.createdAt)
+        && (!('updatedAt' in d) || isValidTimestampOrIso(d.updatedAt));
+    }
+
+    function isValidCollection(d) {
+      return d.keys().hasAll(['name', 'ownerId', 'accentColor', 'isPublic', 'createdAt'])
+        && d.keys().hasOnly([
+          'name', 'tagline', 'coverURL', 'accentColor', 'ownerId',
+          'ownerName', 'followerIds', 'followerCount', 'isPublic',
+          'createdAt', 'updatedAt'
+        ])
+        && d.name is string && d.name.size() > 0 && d.name.size() <= 100
+        && (!('tagline' in d) || (d.tagline is string && d.tagline.size() <= 200))
+        && (!('coverURL' in d) || isValidImageUrl(d.coverURL))
+        && d.accentColor is string && d.accentColor.matches("^#[0-9a-fA-F]{6}$")
+        && isValidDocId(d.ownerId)
+        && (!('ownerName' in d) || (d.ownerName is string && d.ownerName.size() <= 100))
+        && (!('followerIds' in d) || isValidUidSet(d.followerIds, 2000))
+        && (!('followerCount' in d) || (d.followerCount is int && d.followerCount >= 0))
+        && d.isPublic is bool
+        && isValidTimestampOrIso(d.createdAt)
+        && (!('updatedAt' in d) || isValidTimestampOrIso(d.updatedAt));
+    }
+
+    function isValidPartyPhoto(photo) {
+      return photo is map
+        && photo.keys().hasAll(['id', 'url', 'caption', 'uploaderId', 'uploaderName', 'createdAt'])
+        && photo.keys().hasOnly(['id', 'url', 'caption', 'uploaderId', 'uploaderName', 'createdAt'])
+        && photo.id is string && photo.id.size() > 0 && photo.id.size() <= 128
+        && isValidImageUrl(photo.url) && photo.url.size() > 0
+        && photo.caption is string && photo.caption.size() <= 240
+        && isValidDocId(photo.uploaderId)
+        && photo.uploaderName is string && photo.uploaderName.size() > 0 && photo.uploaderName.size() <= 100
+        && isValidTimestampOrIso(photo.createdAt);
+    }
+
+    function isValidEvent(d) {
+      return d.keys().hasAll([
+          'title', 'ownerId', 'startTime', 'goingIds', 'maybeIds',
+          'noIds', 'invitedEmails', 'partyPhotos', 'isPublic', 'createdAt'
+        ])
+        && d.keys().hasOnly([
+          'title', 'description', 'theme', 'coverURL', 'locationName',
+          'locationAddress', 'startTime', 'endTime', 'ownerId', 'ownerName',
+          'goingIds', 'maybeIds', 'noIds', 'invitedEmails', 'partyModeActive',
+          'partyPhotos', 'isPublic', 'createdAt', 'updatedAt'
+        ])
+        && d.title is string && d.title.size() > 0 && d.title.size() <= 140
+        && (!('description' in d) || (d.description is string && d.description.size() <= 4000))
+        && (!('theme' in d) || (d.theme is string && d.theme.size() <= 40))
+        && (!('coverURL' in d) || isValidImageUrl(d.coverURL))
+        && (!('locationName' in d) || (d.locationName is string && d.locationName.size() <= 200))
+        && (!('locationAddress' in d) || (d.locationAddress is string && d.locationAddress.size() <= 300))
+        && isValidTimestampOrIso(d.startTime)
+        && (!('endTime' in d) || isValidTimestampOrIso(d.endTime))
+        && isValidDocId(d.ownerId)
+        && (!('ownerName' in d) || (d.ownerName is string && d.ownerName.size() <= 100))
+        && isValidUidSet(d.goingIds, 1000)
+        && isValidUidSet(d.maybeIds, 1000)
+        && isValidUidSet(d.noIds, 1000)
+        && d.invitedEmails == []
+        && (!('partyModeActive' in d) || d.partyModeActive is bool)
+        && d.partyPhotos is list && d.partyPhotos.size() <= 8
+        && d.isPublic is bool
+        && isValidTimestampOrIso(d.createdAt)
+        && (!('updatedAt' in d) || isValidTimestampOrIso(d.updatedAt));
+    }
+
+    function isSelfRsvpListChange(beforeList, afterList) {
+      return afterList == beforeList
+        || isToggleAdd(beforeList, afterList)
+        || isToggleRemove(beforeList, afterList);
+    }
+
+    function isValidPage(d) {
+      return d.keys().hasAll(['name', 'category', 'ownerId', 'isPublic', 'createdAt'])
+        && d.keys().hasOnly([
+          'name', 'category', 'tagline', 'about', 'avatarURL', 'coverURL',
+          'website', 'ownerId', 'followerIds', 'followerCount', 'plusOneBy',
+          'plusOneCount', 'verified', 'isPublic', 'createdAt', 'updatedAt'
+        ])
+        && d.name is string && d.name.size() > 0 && d.name.size() <= 100
+        && d.category is string && d.category.size() > 0 && d.category.size() <= 80
+        && (!('tagline' in d) || (d.tagline is string && d.tagline.size() <= 200))
+        && (!('about' in d) || (d.about is string && d.about.size() <= 4000))
+        && (!('avatarURL' in d) || isValidImageUrl(d.avatarURL))
+        && (!('coverURL' in d) || isValidImageUrl(d.coverURL))
+        && (!('website' in d) || isValidHttpUrlOrEmpty(d.website))
+        && isValidDocId(d.ownerId)
+        && (!('followerIds' in d) || isValidUidSet(d.followerIds, 2000))
+        && (!('followerCount' in d) || (d.followerCount is int && d.followerCount >= 0))
+        && (!('plusOneBy' in d) || isValidUidSet(d.plusOneBy, 2000))
+        && (!('plusOneCount' in d) || (d.plusOneCount is int && d.plusOneCount >= 0))
+        && (!('verified' in d) || d.verified is bool)
+        && d.isPublic is bool
+        && isValidTimestampOrIso(d.createdAt)
+        && (!('updatedAt' in d) || isValidTimestampOrIso(d.updatedAt));
+    }
+
+    function isValidPhotoEnhancements(e) {
+      return e is map
+        && e.keys().hasOnly([
+          'brightness', 'contrast', 'saturation', 'warmth', 'vignette', 'filter', 'crop'
+        ])
+        && (!('brightness' in e) || (e.brightness is number && e.brightness >= 0 && e.brightness <= 400))
+        && (!('contrast' in e) || (e.contrast is number && e.contrast >= 0 && e.contrast <= 400))
+        && (!('saturation' in e) || (e.saturation is number && e.saturation >= 0 && e.saturation <= 400))
+        && (!('warmth' in e) || (e.warmth is number && e.warmth >= -200 && e.warmth <= 200))
+        && (!('vignette' in e) || (e.vignette is number && e.vignette >= 0 && e.vignette <= 200))
+        && (!('filter' in e) || (e.filter is string && e.filter.size() <= 80))
+        && (!('crop' in e) || (e.crop is string && e.crop.size() <= 40));
+    }
+
+    function isValidPhoto(d) {
+      return d.keys().hasAll(['ownerId', 'ownerName', 'albumName', 'dataUrl', 'isPublic', 'createdAt'])
+        && d.keys().hasOnly([
+          'ownerId', 'ownerName', 'albumName', 'caption', 'dataUrl',
+          'originalFilter', 'enhancements', 'isAutoAwesome', 'autoAwesomeType',
+          'eventId', 'isPublic', 'plusOneBy', 'plusOneCount', 'createdAt'
+        ])
+        && isValidDocId(d.ownerId)
+        && d.ownerName is string && d.ownerName.size() > 0 && d.ownerName.size() <= 100
+        && d.albumName is string && d.albumName.size() > 0 && d.albumName.size() <= 120
+        && (!('caption' in d) || (d.caption is string && d.caption.size() <= 500))
+        && isValidImageUrl(d.dataUrl) && d.dataUrl.size() > 0
+        && (!('originalFilter' in d) || (d.originalFilter is string && d.originalFilter.size() <= 80))
+        && (!('enhancements' in d) || isValidPhotoEnhancements(d.enhancements))
+        && (!('isAutoAwesome' in d) || d.isAutoAwesome is bool)
+        && (!('autoAwesomeType' in d) || (d.autoAwesomeType is string && d.autoAwesomeType.size() <= 40))
+        && (!('eventId' in d) || isValidDocId(d.eventId))
+        && d.isPublic is bool
+        && (!('plusOneBy' in d) || isValidUidSet(d.plusOneBy, 2000))
+        && (!('plusOneCount' in d) || (d.plusOneCount is int && d.plusOneCount >= 0))
+        && isValidTimestampOrIso(d.createdAt);
+    }
+
+    function isValidLocalReview(d) {
+      return d.keys().hasAll([
+          'placeId', 'placeName', 'authorId', 'authorName',
+          'foodScore', 'decorScore', 'serviceScore', 'reviewText', 'isPublic', 'createdAt'
+        ])
+        && d.keys().hasOnly([
+          'placeId', 'placeName', 'placeAddress', 'lat', 'lng',
+          'authorId', 'authorName', 'authorAvatar', 'foodScore', 'decorScore',
+          'serviceScore', 'costTier', 'quoteSummary', 'reviewText', 'photoUrl',
+          'isPublic', 'plusOneBy', 'plusOneCount', 'createdAt'
+        ])
+        && d.placeId is string && d.placeId.size() > 0 && d.placeId.size() <= 256
+        && d.placeName is string && d.placeName.size() > 0 && d.placeName.size() <= 200
+        && (!('placeAddress' in d) || (d.placeAddress is string && d.placeAddress.size() <= 400))
+        && (!('lat' in d) || (d.lat is number && d.lat >= -90 && d.lat <= 90))
+        && (!('lng' in d) || (d.lng is number && d.lng >= -180 && d.lng <= 180))
+        && isValidDocId(d.authorId)
+        && d.authorName is string && d.authorName.size() > 0 && d.authorName.size() <= 100
+        && (!('authorAvatar' in d) || isValidImageUrl(d.authorAvatar))
+        && d.foodScore is int && d.foodScore >= 0 && d.foodScore <= 30
+        && d.decorScore is int && d.decorScore >= 0 && d.decorScore <= 30
+        && d.serviceScore is int && d.serviceScore >= 0 && d.serviceScore <= 30
+        && (!('costTier' in d) || (d.costTier is int && d.costTier >= 1 && d.costTier <= 4))
+        && (!('quoteSummary' in d) || (d.quoteSummary is string && d.quoteSummary.size() <= 200))
+        && d.reviewText is string && d.reviewText.size() <= 4000
+        && (!('photoUrl' in d) || isValidImageUrl(d.photoUrl))
+        && d.isPublic is bool
+        && (!('plusOneBy' in d) || isValidUidSet(d.plusOneBy, 2000))
+        && (!('plusOneCount' in d) || (d.plusOneCount is int && d.plusOneCount >= 0))
+        && isValidTimestampOrIso(d.createdAt);
+    }
+
+    function isValidSpectatorQAItem(item) {
+      return item is map
+        && item.keys().hasAll(['id', 'authorId', 'authorName', 'question', 'answered', 'votes', 'createdAt'])
+        && item.keys().hasOnly(['id', 'authorId', 'authorName', 'question', 'answered', 'votes', 'createdAt'])
+        && item.id is string && item.id.size() > 0 && item.id.size() <= 128
+        && isValidDocId(item.authorId)
+        && item.authorName is string && item.authorName.size() > 0 && item.authorName.size() <= 100
+        && item.question is string && item.question.size() > 0 && item.question.size() <= 280
+        && item.answered is bool
+        && item.votes is int && item.votes >= 0
+        && isValidTimestampOrIso(item.createdAt);
+    }
+
+    function isValidHangoutRoom(d) {
+      return d.keys().hasAll([
+          'title', 'hostId', 'hostName', 'isOnAir', 'status',
+          'participantIds', 'isPublic', 'createdAt'
+        ])
+        && d.keys().hasOnly([
+          'id', 'title', 'hostId', 'hostName', 'hostAvatar', 'isOnAir', 'status',
+          'participantIds', 'lowerThirdText', 'activeProp', 'spectatorQA',
+          'applauseCount', 'isPublic', 'circleId', 'createdAt', 'updatedAt'
+        ])
+        && (!('id' in d) || (d.id is string && d.id.size() <= 160))
+        && d.title is string && d.title.size() > 0 && d.title.size() <= 140
+        && isValidDocId(d.hostId)
+        && d.hostName is string && d.hostName.size() > 0 && d.hostName.size() <= 100
+        && (!('hostAvatar' in d) || isValidImageUrl(d.hostAvatar))
+        && d.isOnAir is bool
+        && d.status in ['live', 'open', 'scheduled', 'ended']
+        && isValidUidSet(d.participantIds, 100)
+        && (!('lowerThirdText' in d) || (d.lowerThirdText is string && d.lowerThirdText.size() <= 160))
+        && (!('activeProp' in d) || (d.activeProp is string && d.activeProp.size() <= 40))
+        && (!('spectatorQA' in d) || (d.spectatorQA is list && d.spectatorQA.size() <= 10))
+        && (!('applauseCount' in d) || (d.applauseCount is int && d.applauseCount >= 0))
+        && d.isPublic is bool
+        && (!('circleId' in d) || (d.circleId is string && d.circleId.size() <= 128))
+        && isValidTimestampOrIso(d.createdAt)
+        && (!('updatedAt' in d) || isValidTimestampOrIso(d.updatedAt));
+    }
+
+    function isValidHangoutMessage(d) {
+      return d.keys().hasAll(['senderId', 'senderName', 'text', 'createdAt'])
+        && d.keys().hasOnly(['senderId', 'senderName', 'senderAvatar', 'text', 'photoUrl', 'createdAt'])
+        && isValidDocId(d.senderId)
+        && d.senderName is string && d.senderName.size() > 0 && d.senderName.size() <= 100
+        && (!('senderAvatar' in d) || isValidImageUrl(d.senderAvatar))
+        && d.text is string && d.text.size() > 0 && d.text.size() <= 2000
+        && (!('photoUrl' in d) || isValidImageUrl(d.photoUrl))
+        && isValidTimestampOrIso(d.createdAt);
+    }
+
+    function isValidHangoutSignal(d) {
+      return d.keys().hasAll(['fromUid', 'toUid', 'type', 'payload', 'createdAt'])
+        && d.keys().hasOnly(['fromUid', 'toUid', 'type', 'payload', 'createdAt'])
+        && isValidDocId(d.fromUid)
+        && isValidDocId(d.toUid)
+        && d.type in ['offer', 'answer', 'candidate', 'join', 'leave']
+        && d.payload is string && d.payload.size() <= 32000
+        && isValidTimestampOrIso(d.createdAt);
+    }
+
+    function isValidNotification(d) {
+      return d.keys().hasAll([
+          'recipientId', 'actorId', 'actorName', 'category',
+          'type', 'message', 'targetPath', 'read', 'createdAt'
+        ])
+        && d.keys().hasOnly([
+          'recipientId', 'actorId', 'actorName', 'actorAvatar', 'category',
+          'type', 'message', 'targetPath', 'read', 'createdAt'
+        ])
+        && isValidDocId(d.recipientId)
+        && isValidDocId(d.actorId)
+        && d.actorName is string && d.actorName.size() > 0 && d.actorName.size() <= 100
+        && (!('actorAvatar' in d) || isValidImageUrl(d.actorAvatar))
+        && d.category in ['social', 'game']
+        && d.type is string && d.type.size() > 0 && d.type.size() <= 60
+        && d.message is string && d.message.size() > 0 && d.message.size() <= 500
+        && d.targetPath is string && d.targetPath.size() > 0 && d.targetPath.size() <= 240
+        && d.targetPath.matches("^/([^/\\\\].*)?$")
+        && d.read is bool
+        && isValidTimestampOrIso(d.createdAt);
+    }
+
+    // --- Collection Rules ---
+
+    match /users/{userId} {
+      allow get, list: if isAuthenticated();
+      allow create: if isOwner(userId)
+        && request.resource.data.uid == userId
+        && request.resource.data.uid == request.auth.uid
+        && isValidUser(request.resource.data)
+        && request.resource.data.get('role', 'user') == 'user'
+        && request.resource.data.get('verified', false) == false
+        && request.resource.data.get('isPage', false) == false
+        && !('pageCategory' in request.resource.data)
+        && !('pageOwnerId' in request.resource.data)
+        && request.resource.data.get('followersCount', 0) == 0
+        && request.resource.data.get('viewsCount', 0) == 0;
+      allow update: if isOwner(userId)
+        && isValidUser(request.resource.data)
+        && uidNotModified()
+        && areImmutableFieldsUnchanged([
+          'uid', 'createdAt', 'role', 'verified', 'isPage',
+          'pageCategory', 'pageOwnerId', 'followersCount', 'viewsCount'
+        ]);
+      allow delete: if isOwner(userId);
+    }
+
+    match /users_private/{userId} {
+      allow get: if isOwner(userId);
+      allow list: if false;
+      allow create: if isOwner(userId)
+        && request.resource.data.uid == userId
+        && request.resource.data.uid == request.auth.uid
+        && isValidUserPrivate(request.resource.data)
+        && request.resource.data.get('profileVisitors', []).size() == 0;
+      allow update: if isOwner(userId)
+        && isValidUserPrivate(request.resource.data)
+        && uidNotModified()
+        && areImmutableFieldsUnchanged(['uid', 'profileVisitors']);
+      allow delete: if isOwner(userId);
+    }
+
+    match /posts/{postId} {
+      allow get: if canReadPostData(resource.data);
+      allow list: if isAuthenticated()
+        && (
+          resource.data.visibility == 'public'
+          || resource.data.authorId == request.auth.uid
+          || request.auth.uid in resource.data.allowedUserIds
+        );
+      allow create: if isAuthenticated()
+        && isValidPost(request.resource.data)
+        && request.resource.data.authorId == request.auth.uid
+        && request.resource.data.plusOneBy.size() == 0
+        && request.resource.data.plusOneCount == 0
+        && request.resource.data.commentsCount == 0
+        && request.resource.data.reshareCount == 0
+        && request.resource.data.get('isPinned', false) == false
+        && isAuthorVerifiedMatch(request.resource.data.get('authorVerified', false))
+        && (
+          (!('asPageId' in request.resource.data) && !('asPageName' in request.resource.data))
+          || (
+            ('asPageId' in request.resource.data)
+            && exists(/databases/$(database)/documents/pages/$(request.resource.data.asPageId))
+            && get(/databases/$(database)/documents/pages/$(request.resource.data.asPageId)).data.ownerId == request.auth.uid
+            && (
+              !('asPageName' in request.resource.data)
+              || request.resource.data.asPageName == get(/databases/$(database)/documents/pages/$(request.resource.data.asPageId)).data.name
+            )
+          )
+        )
+        && (
+          (!('parentPostId' in request.resource.data) && !('rootPostId' in request.resource.data))
+          || (
+            ('parentPostId' in request.resource.data)
+            && exists(/databases/$(database)/documents/posts/$(request.resource.data.parentPostId))
+            && canReadPostData(get(/databases/$(database)/documents/posts/$(request.resource.data.parentPostId)).data)
+            && get(/databases/$(database)/documents/posts/$(request.resource.data.parentPostId)).data.get('resharesDisabled', false) == false
+            && (
+              get(/databases/$(database)/documents/posts/$(request.resource.data.parentPostId)).data.visibility == 'public'
+              || (
+                request.resource.data.visibility == get(/databases/$(database)/documents/posts/$(request.resource.data.parentPostId)).data.visibility
+                && request.resource.data.get('allowedUserIds', []).toSet().difference(
+                  get(/databases/$(database)/documents/posts/$(request.resource.data.parentPostId)).data.get('allowedUserIds', []).toSet().union(
+                    [get(/databases/$(database)/documents/posts/$(request.resource.data.parentPostId)).data.authorId].toSet()
+                  )
+                ).size() == 0
+              )
+            )
+            && (
+              !('rootPostId' in request.resource.data)
+              || request.resource.data.rootPostId == get(/databases/$(database)/documents/posts/$(request.resource.data.parentPostId)).data.get('rootPostId', request.resource.data.parentPostId)
+            )
+          )
+        )
+        && (
+          (
+            request.resource.data.visibility != 'community'
+            && !('communityId' in request.resource.data)
+          )
+          || (
+            ('communityId' in request.resource.data)
+            && exists(/databases/$(database)/documents/communities/$(request.resource.data.communityId))
+            && isCommunityMember(get(/databases/$(database)/documents/communities/$(request.resource.data.communityId)).data)
+            && (
+              get(/databases/$(database)/documents/communities/$(request.resource.data.communityId)).data.isPublic == true
+              || (
+                request.resource.data.visibility != 'public'
+                && (
+                  request.resource.data.visibility != 'community'
+                  || request.resource.data.allowedUserIds.toSet().difference(
+                    get(/databases/$(database)/documents/communities/$(request.resource.data.communityId)).data.get('memberIds', []).toSet().union(
+                      [get(/databases/$(database)/documents/communities/$(request.resource.data.communityId)).data.ownerId].toSet()
+                    )
+                  ).size() == 0
+                )
+              )
+            )
+          )
+        )
+        && (
+          (
+            request.resource.data.visibility != 'collection'
+            && !('collectionId' in request.resource.data)
+          )
+          || (
+            ('collectionId' in request.resource.data)
+            && exists(/databases/$(database)/documents/collections/$(request.resource.data.collectionId))
+            && get(/databases/$(database)/documents/collections/$(request.resource.data.collectionId)).data.ownerId == request.auth.uid
+            && (
+              get(/databases/$(database)/documents/collections/$(request.resource.data.collectionId)).data.isPublic == true
+              || request.resource.data.visibility != 'public'
+            )
+          )
+        )
+        && (
+          !('eventId' in request.resource.data)
+          || (
+            exists(/databases/$(database)/documents/events/$(request.resource.data.eventId))
+            && canReadEvent(get(/databases/$(database)/documents/events/$(request.resource.data.eventId)).data)
+            && (
+              get(/databases/$(database)/documents/events/$(request.resource.data.eventId)).data.isPublic == true
+              || request.resource.data.visibility != 'public'
+            )
+          )
+        );
+      allow update: if isAuthenticated()
+        && areImmutableFieldsUnchanged([
+          'authorId', 'authorName', 'authorAvatar', 'authorVerified',
+          'asPageId', 'asPageName', 'commentsCount', 'reshareCount',
+          'parentPostId', 'rootPostId', 'visibility', 'allowedUserIds', 'createdAt'
+        ])
+        && (!('updatedAt' in request.resource.data) || isValidTimestampOrIso(request.resource.data.updatedAt))
+        && (
+          (
+            resource.data.authorId == request.auth.uid
+            && request.resource.data.content is string && request.resource.data.content.size() <= 10000
+            && (!('commentsLocked' in request.resource.data) || request.resource.data.commentsLocked is bool)
+            && (!('resharesDisabled' in request.resource.data) || request.resource.data.resharesDisabled is bool)
+            && (
+              (
+                !('communityId' in resource.data)
+                && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                  'content', 'commentsLocked', 'resharesDisabled', 'isPinned', 'updatedAt'
+                ])
+                && (!('isPinned' in request.resource.data) || request.resource.data.isPinned is bool)
+              )
+              || (
+                ('communityId' in resource.data)
+                && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                  'content', 'commentsLocked', 'resharesDisabled', 'updatedAt'
+                ])
+              )
+            )
+          )
+          || (
+            ('communityId' in resource.data)
+            && resource.data.visibility in ['community', 'public']
+            && canReadPostData(resource.data)
+            && exists(/databases/$(database)/documents/communities/$(resource.data.communityId))
+            && isCommunityMod(get(/databases/$(database)/documents/communities/$(resource.data.communityId)).data)
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isPinned', 'updatedAt'])
+            && (!('isPinned' in request.resource.data) || request.resource.data.isPinned is bool)
+          )
+          || (
+            canReadPostData(resource.data)
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'plusOneBy', 'plusOneCount', 'updatedAt'
+            ])
+            && isValidUidSet(request.resource.data.plusOneBy, 2000)
+            && request.resource.data.plusOneCount is int && request.resource.data.plusOneCount >= 0
+            && isSingleUidToggleWithCounter(
+              resource.data.plusOneBy,
+              request.resource.data.plusOneBy,
+              resource.data.plusOneCount,
+              request.resource.data.plusOneCount
+            )
+          )
+          || (
+            canReadPostData(resource.data)
+            && resource.data.get('poll', null) != null
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['poll', 'updatedAt'])
+            && isValidPollVoteUpdate(resource.data.poll, request.resource.data.poll)
+          )
+        );
+      allow delete: if isAuthenticated()
+        && (
+          resource.data.authorId == request.auth.uid
+          || (
+            ('communityId' in resource.data)
+            && resource.data.visibility in ['community', 'public']
+            && canReadPostData(resource.data)
+            && exists(/databases/$(database)/documents/communities/$(resource.data.communityId))
+            && isCommunityMod(get(/databases/$(database)/documents/communities/$(resource.data.communityId)).data)
+          )
+        );
+    }
+
+    match /comments/{commentId} {
+      allow get, list: if isAuthenticated()
+        && (
+          resource.data.authorId == request.auth.uid
+          || resource.data.postVisibility == 'public'
+          || resource.data.postAuthorId == request.auth.uid
+          || request.auth.uid in resource.data.postAllowedUserIds
+        );
+      allow create: if isAuthenticated()
+        && isValidComment(request.resource.data)
+        && request.resource.data.authorId == request.auth.uid
+        && request.resource.data.plusOneBy.size() == 0
+        && request.resource.data.plusOneCount == 0
+        && isAuthorVerifiedMatch(request.resource.data.get('authorVerified', false))
+        && exists(/databases/$(database)/documents/posts/$(request.resource.data.postId))
+        && canReadPostData(get(/databases/$(database)/documents/posts/$(request.resource.data.postId)).data)
+        && get(/databases/$(database)/documents/posts/$(request.resource.data.postId)).data.get('commentsLocked', false) == false
+        && request.resource.data.postVisibility == get(/databases/$(database)/documents/posts/$(request.resource.data.postId)).data.visibility
+        && request.resource.data.postAuthorId == get(/databases/$(database)/documents/posts/$(request.resource.data.postId)).data.authorId
+        && request.resource.data.postAllowedUserIds == get(/databases/$(database)/documents/posts/$(request.resource.data.postId)).data.get('allowedUserIds', []);
+      allow update: if isAuthenticated()
+        && isValidComment(request.resource.data)
+        && areImmutableFieldsUnchanged([
+          'postId', 'postVisibility', 'postAuthorId', 'postAllowedUserIds',
+          'authorId', 'authorName', 'authorAvatar', 'authorVerified', 'createdAt'
+        ])
+        && (
+          (
+            resource.data.authorId == request.auth.uid
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['text'])
+          )
+          || (
+            (
+              resource.data.authorId == request.auth.uid
+              || resource.data.postVisibility == 'public'
+              || resource.data.postAuthorId == request.auth.uid
+              || request.auth.uid in resource.data.postAllowedUserIds
+            )
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['plusOneBy', 'plusOneCount'])
+            && isSingleUidToggleWithCounter(
+              resource.data.plusOneBy,
+              request.resource.data.plusOneBy,
+              resource.data.plusOneCount,
+              request.resource.data.plusOneCount
+            )
+          )
+        );
+      allow delete: if isAuthenticated()
+        && (
+          resource.data.authorId == request.auth.uid
+          || resource.data.postAuthorId == request.auth.uid
+        );
+    }
+
+    match /communities/{communityId} {
+      allow get: if isAuthenticated()
+        && (
+          resource.data.isPublic == true
+          || resource.data.ownerId == request.auth.uid
+          || request.auth.uid in resource.data.get('memberIds', [])
+        );
+      allow list: if isAuthenticated()
+        && (
+          resource.data.isPublic == true
+          || resource.data.ownerId == request.auth.uid
+          || request.auth.uid in resource.data.memberIds
+        );
+      allow create: if isAuthenticated()
+        && isValidCommunity(request.resource.data)
+        && request.resource.data.ownerId == request.auth.uid
+        && request.resource.data.get('memberIds', []) == [request.auth.uid]
+        && request.resource.data.get('moderatorIds', []) == [request.auth.uid]
+        && request.resource.data.get('memberCount', 0) == 1;
+      allow update: if isAuthenticated()
+        && isValidCommunity(request.resource.data)
+        && areImmutableFieldsUnchanged(['ownerId', 'createdAt'])
+        && (
+          (
+            resource.data.ownerId == request.auth.uid
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'name', 'tagline', 'description', 'coverURL', 'categories', 'isPublic', 'updatedAt'
+            ])
+          )
+          || (
+            resource.data.ownerId == request.auth.uid
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['moderatorIds', 'updatedAt'])
+            && resource.data.ownerId in request.resource.data.moderatorIds
+            && request.resource.data.moderatorIds.toSet().difference(resource.data.get('memberIds', []).toSet()).size() == 0
+            && (
+              (
+                request.resource.data.moderatorIds.toSet().difference(resource.data.get('moderatorIds', []).toSet()).size() == 1
+                && resource.data.get('moderatorIds', []).toSet().difference(request.resource.data.moderatorIds.toSet()).size() == 0
+              )
+              || (
+                request.resource.data.moderatorIds.toSet().difference(resource.data.get('moderatorIds', []).toSet()).size() == 0
+                && resource.data.get('moderatorIds', []).toSet().difference(request.resource.data.moderatorIds.toSet()).size() == 1
+              )
+            )
+          )
+          || (
+            isCommunityMod(resource.data)
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'memberIds', 'moderatorIds', 'memberCount', 'updatedAt'
+            ])
+            && resource.data.ownerId in request.resource.data.memberIds
+            && resource.data.ownerId in request.resource.data.moderatorIds
+            && request.resource.data.memberIds.size() == resource.data.get('memberIds', []).size() - 1
+            && request.resource.data.memberIds.toSet().difference(resource.data.get('memberIds', []).toSet()).size() == 0
+            && request.resource.data.moderatorIds.toSet() == resource.data.get('moderatorIds', []).toSet().intersection(request.resource.data.memberIds.toSet())
+            && (
+              resource.data.ownerId == request.auth.uid
+              || request.resource.data.moderatorIds.toSet() == resource.data.get('moderatorIds', []).toSet()
+            )
+            && request.resource.data.memberCount >= 0
+            && request.resource.data.memberCount == resource.data.get('memberCount', 0) - 1
+          )
+          || (
+            resource.data.isPublic == true
+            && request.auth.uid != resource.data.ownerId
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'memberIds', 'moderatorIds', 'memberCount', 'updatedAt'
+            ])
+            && isToggleAdd(resource.data.get('memberIds', []), request.resource.data.memberIds)
+            && request.resource.data.memberCount == resource.data.get('memberCount', 0) + 1
+            && request.resource.data.moderatorIds == resource.data.get('moderatorIds', [])
+          )
+          || (
+            request.auth.uid != resource.data.ownerId
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'memberIds', 'moderatorIds', 'memberCount', 'updatedAt'
+            ])
+            && isToggleRemove(resource.data.get('memberIds', []), request.resource.data.memberIds)
+            && request.resource.data.memberCount >= 0
+            && request.resource.data.memberCount == resource.data.get('memberCount', 0) - 1
+            && (
+              (
+                !(request.auth.uid in resource.data.get('moderatorIds', []))
+                && request.resource.data.moderatorIds == resource.data.get('moderatorIds', [])
+              )
+              || isToggleRemove(resource.data.get('moderatorIds', []), request.resource.data.moderatorIds)
+            )
+          )
+        );
+      allow delete: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+    }
+
+    match /collections/{collectionId} {
+      allow get, list: if isAuthenticated()
+        && (resource.data.isPublic == true || resource.data.ownerId == request.auth.uid);
+      allow create: if isAuthenticated()
+        && isValidCollection(request.resource.data)
+        && request.resource.data.ownerId == request.auth.uid
+        && request.resource.data.get('followerIds', []) == [request.auth.uid]
+        && request.resource.data.get('followerCount', 0) == 1;
+      allow update: if isAuthenticated()
+        && isValidCollection(request.resource.data)
+        && areImmutableFieldsUnchanged(['ownerId', 'ownerName', 'createdAt'])
+        && (
+          (
+            resource.data.ownerId == request.auth.uid
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'name', 'tagline', 'coverURL', 'accentColor', 'isPublic', 'updatedAt'
+            ])
+          )
+          || (
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'followerIds', 'followerCount', 'updatedAt'
+            ])
+            && (
+              (
+                (resource.data.isPublic == true || resource.data.ownerId == request.auth.uid)
+                && isToggleAdd(resource.data.get('followerIds', []), request.resource.data.followerIds)
+                && request.resource.data.followerCount == resource.data.get('followerCount', 0) + 1
+              )
+              || (
+                isToggleRemove(resource.data.get('followerIds', []), request.resource.data.followerIds)
+                && request.resource.data.followerCount >= 0
+                && request.resource.data.followerCount == resource.data.get('followerCount', 0) - 1
+              )
+            )
+          )
+        );
+      allow delete: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+    }
+
+    match /events/{eventId} {
+      allow get: if canReadEvent(resource.data);
+      allow list: if isAuthenticated()
+        && (
+          resource.data.ownerId == request.auth.uid
+          || (
+            resource.data.invitedEmails == []
+            && (
+              resource.data.isPublic == true
+              || request.auth.uid in resource.data.goingIds
+              || request.auth.uid in resource.data.maybeIds
+            )
+          )
+        );
+      allow create: if isAuthenticated()
+        && isValidEvent(request.resource.data)
+        && request.resource.data.ownerId == request.auth.uid
+        && request.resource.data.goingIds == [request.auth.uid]
+        && request.resource.data.maybeIds == []
+        && request.resource.data.noIds == []
+        && request.resource.data.invitedEmails == []
+        && request.resource.data.partyPhotos == [];
+      allow update: if isAuthenticated()
+        && isValidEvent(request.resource.data)
+        && areImmutableFieldsUnchanged(['ownerId', 'ownerName', 'createdAt'])
+        && request.resource.data.get('invitedEmails', []) == []
+        && (
+          (
+            resource.data.ownerId == request.auth.uid
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'title', 'description', 'theme', 'coverURL', 'locationName',
+              'locationAddress', 'startTime', 'endTime', 'invitedEmails',
+              'partyModeActive', 'isPublic', 'updatedAt'
+            ])
+          )
+          || (
+            resource.data.ownerId == request.auth.uid
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['partyPhotos', 'updatedAt'])
+            && request.resource.data.partyPhotos.size() <= resource.data.get('partyPhotos', []).size()
+            && request.resource.data.partyPhotos.toSet().difference(resource.data.get('partyPhotos', []).toSet()).size() == 0
+          )
+          || (
+            canReadEvent(resource.data)
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'goingIds', 'maybeIds', 'noIds', 'updatedAt'
+            ])
+            && isSelfRsvpListChange(resource.data.get('goingIds', []), request.resource.data.get('goingIds', []))
+            && isSelfRsvpListChange(resource.data.get('maybeIds', []), request.resource.data.get('maybeIds', []))
+            && isSelfRsvpListChange(resource.data.get('noIds', []), request.resource.data.get('noIds', []))
+            && !(request.auth.uid in request.resource.data.get('goingIds', []) && request.auth.uid in request.resource.data.get('maybeIds', []))
+            && !(request.auth.uid in request.resource.data.get('goingIds', []) && request.auth.uid in request.resource.data.get('noIds', []))
+            && !(request.auth.uid in request.resource.data.get('maybeIds', []) && request.auth.uid in request.resource.data.get('noIds', []))
+          )
+          || (
+            canReadEvent(resource.data)
+            && (resource.data.get('partyModeActive', false) == true || resource.data.ownerId == request.auth.uid)
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['partyPhotos', 'updatedAt'])
+            && request.resource.data.partyPhotos.size() == resource.data.get('partyPhotos', []).size() + 1
+            && (
+              resource.data.get('partyPhotos', []).size() == 0
+              || request.resource.data.partyPhotos[0 : resource.data.partyPhotos.size()] == resource.data.partyPhotos
+            )
+            && isValidPartyPhoto(request.resource.data.partyPhotos[request.resource.data.partyPhotos.size() - 1])
+            && request.resource.data.partyPhotos[request.resource.data.partyPhotos.size() - 1].uploaderId == request.auth.uid
+          )
+        );
+      allow delete: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+    }
+
+    match /pages/{pageId} {
+      allow get, list: if isAuthenticated()
+        && (resource.data.isPublic == true || resource.data.ownerId == request.auth.uid);
+      allow create: if isAuthenticated()
+        && isValidPage(request.resource.data)
+        && request.resource.data.ownerId == request.auth.uid
+        && request.resource.data.get('verified', false) == false
+        && request.resource.data.get('followerIds', []) == [request.auth.uid]
+        && request.resource.data.get('followerCount', 0) == 1
+        && request.resource.data.get('plusOneBy', []).size() == 0
+        && request.resource.data.get('plusOneCount', 0) == 0;
+      allow update: if isAuthenticated()
+        && isValidPage(request.resource.data)
+        && areImmutableFieldsUnchanged(['ownerId', 'verified', 'createdAt'])
+        && (
+          (
+            resource.data.ownerId == request.auth.uid
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'name', 'category', 'tagline', 'about', 'avatarURL',
+              'coverURL', 'website', 'isPublic', 'updatedAt'
+            ])
+          )
+          || (
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'followerIds', 'followerCount', 'updatedAt'
+            ])
+            && (
+              (
+                (resource.data.isPublic == true || resource.data.ownerId == request.auth.uid)
+                && isToggleAdd(resource.data.get('followerIds', []), request.resource.data.followerIds)
+                && request.resource.data.followerCount == resource.data.get('followerCount', 0) + 1
+              )
+              || (
+                isToggleRemove(resource.data.get('followerIds', []), request.resource.data.followerIds)
+                && request.resource.data.followerCount >= 0
+                && request.resource.data.followerCount == resource.data.get('followerCount', 0) - 1
+              )
+            )
+          )
+          || (
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'plusOneBy', 'plusOneCount', 'updatedAt'
+            ])
+            && (
+              (
+                (resource.data.isPublic == true || resource.data.ownerId == request.auth.uid)
+                && isToggleAdd(resource.data.get('plusOneBy', []), request.resource.data.plusOneBy)
+                && request.resource.data.plusOneCount == resource.data.get('plusOneCount', 0) + 1
+              )
+              || (
+                isToggleRemove(resource.data.get('plusOneBy', []), request.resource.data.plusOneBy)
+                && request.resource.data.plusOneCount >= 0
+                && request.resource.data.plusOneCount == resource.data.get('plusOneCount', 0) - 1
+              )
+            )
+          )
+        );
+      allow delete: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+    }
+
+    match /photos/{photoId} {
+      allow get, list: if isAuthenticated()
+        && (resource.data.isPublic == true || resource.data.ownerId == request.auth.uid);
+      allow create: if isAuthenticated()
+        && isValidPhoto(request.resource.data)
+        && request.resource.data.ownerId == request.auth.uid
+        && request.resource.data.get('plusOneBy', []).size() == 0
+        && request.resource.data.get('plusOneCount', 0) == 0
+        && (
+          !('eventId' in request.resource.data)
+          || (
+            exists(/databases/$(database)/documents/events/$(request.resource.data.eventId))
+            && canReadEvent(get(/databases/$(database)/documents/events/$(request.resource.data.eventId)).data)
+            && (
+              get(/databases/$(database)/documents/events/$(request.resource.data.eventId)).data.ownerId == request.auth.uid
+              || get(/databases/$(database)/documents/events/$(request.resource.data.eventId)).data.get('partyModeActive', false) == true
+            )
+            && (
+              get(/databases/$(database)/documents/events/$(request.resource.data.eventId)).data.isPublic == true
+              || request.resource.data.isPublic == false
+            )
+          )
+        );
+      allow update: if isAuthenticated()
+        && isValidPhoto(request.resource.data)
+        && areImmutableFieldsUnchanged(['ownerId', 'ownerName', 'dataUrl', 'eventId', 'createdAt'])
+        && (
+          (
+            resource.data.ownerId == request.auth.uid
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'albumName', 'caption', 'originalFilter', 'enhancements',
+              'isAutoAwesome', 'autoAwesomeType', 'isPublic'
+            ])
+            && (
+              !('eventId' in resource.data)
+              || request.resource.data.isPublic == false
+              || (
+                exists(/databases/$(database)/documents/events/$(resource.data.eventId))
+                && get(/databases/$(database)/documents/events/$(resource.data.eventId)).data.isPublic == true
+              )
+            )
+          )
+          || (
+            (resource.data.isPublic == true || resource.data.ownerId == request.auth.uid)
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'plusOneBy', 'plusOneCount'
+            ])
+            && isSingleUidToggleWithCounter(
+              resource.data.get('plusOneBy', []),
+              request.resource.data.plusOneBy,
+              resource.data.get('plusOneCount', 0),
+              request.resource.data.plusOneCount
+            )
+          )
+        );
+      allow delete: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+    }
+
+    match /local_reviews/{reviewId} {
+      allow get, list: if isAuthenticated()
+        && (resource.data.isPublic == true || resource.data.authorId == request.auth.uid);
+      allow create: if isAuthenticated()
+        && isValidLocalReview(request.resource.data)
+        && request.resource.data.authorId == request.auth.uid
+        && request.resource.data.get('plusOneBy', []).size() == 0
+        && request.resource.data.get('plusOneCount', 0) == 0;
+      allow update: if isAuthenticated()
+        && isValidLocalReview(request.resource.data)
+        && areImmutableFieldsUnchanged([
+          'placeId', 'placeName', 'placeAddress', 'lat', 'lng',
+          'authorId', 'authorName', 'authorAvatar', 'createdAt'
+        ])
+        && (
+          (
+            resource.data.authorId == request.auth.uid
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'foodScore', 'decorScore', 'serviceScore', 'costTier',
+              'quoteSummary', 'reviewText', 'photoUrl', 'isPublic'
+            ])
+          )
+          || (
+            (resource.data.isPublic == true || resource.data.authorId == request.auth.uid)
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'plusOneBy', 'plusOneCount'
+            ])
+            && isSingleUidToggleWithCounter(
+              resource.data.get('plusOneBy', []),
+              request.resource.data.plusOneBy,
+              resource.data.get('plusOneCount', 0),
+              request.resource.data.plusOneCount
+            )
+          )
+        );
+      allow delete: if isAuthenticated() && resource.data.authorId == request.auth.uid;
+    }
+
+    match /hangout_rooms/{roomId} {
+      allow get: if canReadHangoutRoom(resource.data);
+      allow list: if isAuthenticated()
+        && (
+          resource.data.isPublic == true
+          || resource.data.hostId == request.auth.uid
+          || request.auth.uid in resource.data.participantIds
+        );
+      allow create: if isAuthenticated()
+        && roomId.size() > 0 && roomId.size() <= 160
+        && !roomId.matches(".*[/].*")
+        && (!roomId.matches("^huddle-.*") || roomId.matches("^huddle-" + request.auth.uid + "-.*"))
+        && isValidHangoutRoom(request.resource.data)
+        && (!('id' in request.resource.data) || request.resource.data.id == roomId)
+        && request.resource.data.hostId == request.auth.uid
+        && request.resource.data.get('applauseCount', 0) == 0
+        && request.resource.data.get('spectatorQA', []).size() == 0
+        && (
+          request.resource.data.participantIds.size() == 0
+          || request.auth.uid in request.resource.data.participantIds
+        );
+      allow update: if isAuthenticated()
+        && areImmutableFieldsUnchanged([
+          'id', 'hostId', 'hostName', 'hostAvatar', 'circleId', 'createdAt', 'applauseCount'
+        ])
+        && (
+          (
+            resource.data.hostId == request.auth.uid
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'title', 'isOnAir', 'status', 'participantIds', 'lowerThirdText',
+              'activeProp', 'isPublic', 'updatedAt'
+            ])
+            && isValidHangoutRoom(request.resource.data)
+          )
+          || (
+            resource.data.isPublic == true
+            && resource.data.status != 'ended'
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'participantIds', 'updatedAt'
+            ])
+            && isValidHangoutRoom(request.resource.data)
+            && isToggleAdd(resource.data.get('participantIds', []), request.resource.data.participantIds)
+          )
+          || (
+            canReadHangoutRoom(resource.data)
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'participantIds', 'updatedAt'
+            ])
+            && isValidHangoutRoom(request.resource.data)
+            && isToggleRemove(resource.data.get('participantIds', []), request.resource.data.participantIds)
+          )
+          || (
+            canReadHangoutRoom(resource.data)
+            && resource.data.status != 'ended'
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'spectatorQA', 'updatedAt'
+            ])
+            && isValidHangoutRoom(request.resource.data)
+            && request.resource.data.spectatorQA.size() == resource.data.get('spectatorQA', []).size() + 1
+            && (
+              resource.data.get('spectatorQA', []).size() == 0
+              || request.resource.data.spectatorQA[0 : resource.data.spectatorQA.size()] == resource.data.spectatorQA
+            )
+            && isValidSpectatorQAItem(request.resource.data.spectatorQA[request.resource.data.spectatorQA.size() - 1])
+            && request.resource.data.spectatorQA[request.resource.data.spectatorQA.size() - 1].authorId == request.auth.uid
+            && request.resource.data.spectatorQA[request.resource.data.spectatorQA.size() - 1].answered == false
+            && request.resource.data.spectatorQA[request.resource.data.spectatorQA.size() - 1].votes == 1
+          )
+        );
+      allow delete: if isAuthenticated() && resource.data.hostId == request.auth.uid;
+
+      match /messages/{messageId} {
+        allow get, list: if isAuthenticated()
+          && exists(/databases/$(database)/documents/hangout_rooms/$(roomId))
+          && canReadHangoutRoom(get(/databases/$(database)/documents/hangout_rooms/$(roomId)).data);
+        allow create: if isAuthenticated()
+          && exists(/databases/$(database)/documents/hangout_rooms/$(roomId))
+          && canReadHangoutRoom(get(/databases/$(database)/documents/hangout_rooms/$(roomId)).data)
+          && get(/databases/$(database)/documents/hangout_rooms/$(roomId)).data.status != 'ended'
+          && isValidHangoutMessage(request.resource.data)
+          && request.resource.data.senderId == request.auth.uid;
+        allow update: if false;
+        allow delete: if isAuthenticated()
+          && (
+            resource.data.senderId == request.auth.uid
+            || (
+              exists(/databases/$(database)/documents/hangout_rooms/$(roomId))
+              && get(/databases/$(database)/documents/hangout_rooms/$(roomId)).data.hostId == request.auth.uid
+            )
+          );
+      }
+
+      match /signals/{signalId} {
+        allow get, list: if isAuthenticated()
+          && exists(/databases/$(database)/documents/hangout_rooms/$(roomId))
+          && canReadHangoutRoom(get(/databases/$(database)/documents/hangout_rooms/$(roomId)).data)
+          && (
+            resource.data.toUid == request.auth.uid
+            || resource.data.toUid == 'all'
+            || resource.data.fromUid == request.auth.uid
+          );
+        allow create: if isAuthenticated()
+          && exists(/databases/$(database)/documents/hangout_rooms/$(roomId))
+          && canReadHangoutRoom(get(/databases/$(database)/documents/hangout_rooms/$(roomId)).data)
+          && get(/databases/$(database)/documents/hangout_rooms/$(roomId)).data.status != 'ended'
+          && isValidHangoutSignal(request.resource.data)
+          && request.resource.data.fromUid == request.auth.uid
+          && (
+            request.resource.data.toUid == 'all'
+            || request.resource.data.toUid == get(/databases/$(database)/documents/hangout_rooms/$(roomId)).data.hostId
+            || request.resource.data.toUid in get(/databases/$(database)/documents/hangout_rooms/$(roomId)).data.get('participantIds', [])
+          );
+        allow update: if false;
+        allow delete: if isAuthenticated()
+          && (
+            resource.data.fromUid == request.auth.uid
+            || resource.data.toUid == request.auth.uid
+            || (
+              exists(/databases/$(database)/documents/hangout_rooms/$(roomId))
+              && get(/databases/$(database)/documents/hangout_rooms/$(roomId)).data.hostId == request.auth.uid
+            )
+          );
+      }
+    }
+
+    match /game_scores/{scoreId} {
+      allow get, list: if isAuthenticated();
+      allow create, update, delete: if false;
+    }
+
+    match /notifications/{notificationId} {
+      allow get, list: if isAuthenticated()
+        && resource.data.recipientId == request.auth.uid;
+      allow create: if false;
+      allow update: if isAuthenticated()
+        && resource.data.recipientId == request.auth.uid
+        && isValidNotification(request.resource.data)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read'])
+        && areImmutableFieldsUnchanged([
+          'recipientId', 'actorId', 'actorName', 'actorAvatar',
+          'category', 'type', 'message', 'targetPath', 'createdAt'
+        ]);
+      allow delete: if isAuthenticated()
+        && resource.data.recipientId == request.auth.uid;
+    }
+
+    match /media/{mediaId} {
+      allow read, write: if false;
+
+      match /chunks/{chunkId} {
+        allow read, write: if false;
+      }
+    }
+
+    match /_meta/{docId} {
+      allow read, write: if false;
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

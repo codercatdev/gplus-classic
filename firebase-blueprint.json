@@ -1,0 +1,361 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "Public User Profile",
+      "description": "PII-free public profile for a Google+ user or mirrored Brand Page identity.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "displayName": { "type": "string", "maxLength": 100 },
+        "photoURL": { "type": "string", "maxLength": 200000 },
+        "coverURL": { "type": "string", "maxLength": 200000 },
+        "tagline": { "type": "string", "maxLength": 200 },
+        "about": { "type": "string", "maxLength": 4000 },
+        "workHistory": { "type": "array", "description": "Roles and employers (max 10)" },
+        "schoolHistory": { "type": "array", "description": "Schools and degrees (max 10)" },
+        "placesLived": { "type": "array", "description": "Current and past cities (max 10)" },
+        "interests": { "type": "array", "description": "Topic interests (max 20)" },
+        "contributorLinks": { "type": "array", "description": "Authored publication links (max 6)" },
+        "otherProfiles": { "type": "array", "description": "External profile links (max 6)" },
+        "vanityUrl": { "type": "string", "maxLength": 80 },
+        "verified": { "type": "boolean" },
+        "isPage": { "type": "boolean" },
+        "pageCategory": { "type": "string", "maxLength": 80 },
+        "pageOwnerId": { "type": "string", "maxLength": 128 },
+        "followersCount": { "type": "number" },
+        "viewsCount": { "type": "number" },
+        "fieldVisibility": { "type": "object", "description": "Public profile section visibility flags ('public')" },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" },
+        "role": { "type": "string", "enum": ["user", "admin", "page"] }
+      },
+      "required": ["uid", "displayName", "createdAt"]
+    },
+    "UserPrivate": {
+      "title": "Private User Data",
+      "description": "Owner-only private settings, email, Circles graph, Sparks pins, and recent visitors.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "email": { "type": "string", "maxLength": 320 },
+        "circles": {
+          "type": "array",
+          "description": "Array of { id, name, color, description, memberIds } (max 20)"
+        },
+        "pinnedSparks": { "type": "array", "description": "Pinned Spark topic strings (max 20)" },
+        "mutedPostIds": { "type": "array", "description": "Muted post IDs (max 200)" },
+        "profileVisitors": {
+          "type": "array",
+          "description": "Server-recorded recent visitors capped at 30"
+        },
+        "notificationsPrefs": {
+          "type": "object",
+          "description": "Notification preferences for social and game categories"
+        },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["uid", "circles", "updatedAt"]
+    },
+    "Post": {
+      "title": "Stream Post",
+      "description": "Public, Circle-scoped, Community, or Collection post with optional poll, media, link preview, or reshare lineage.",
+      "type": "object",
+      "properties": {
+        "authorId": { "type": "string", "maxLength": 128 },
+        "authorName": { "type": "string", "maxLength": 100 },
+        "authorAvatar": { "type": "string", "maxLength": 200000 },
+        "authorVerified": { "type": "boolean" },
+        "asPageId": { "type": "string", "maxLength": 128 },
+        "asPageName": { "type": "string", "maxLength": 100 },
+        "content": { "type": "string", "maxLength": 10000 },
+        "mediaUrls": { "type": "array", "description": "Attached photo/video URLs or Canvas-compressed image data URLs (max 4 items, <= 200000 chars each)" },
+        "mediaType": { "type": "string", "enum": ["none", "photo", "album", "video", "link", "poll", "event", "location"] },
+        "linkPreview": { "type": "object" },
+        "poll": { "type": "object", "description": "{ question?, options (2-5 of { id, label, votes[] }), multiSelect?, endsAt? (Firestore Timestamp) }" },
+        "location": { "type": "object" },
+        "hashtags": { "type": "array" },
+        "mentionedUserIds": { "type": "array" },
+        "visibility": { "type": "string", "enum": ["public", "circles", "community", "collection"] },
+        "circleIds": { "type": "array" },
+        "allowedUserIds": { "type": "array" },
+        "communityId": { "type": "string", "maxLength": 128 },
+        "communityCategory": { "type": "string", "maxLength": 80 },
+        "collectionId": { "type": "string", "maxLength": 128 },
+        "eventId": { "type": "string", "maxLength": 128 },
+        "parentPostId": { "type": "string", "maxLength": 128 },
+        "rootPostId": { "type": "string", "maxLength": 128 },
+        "reshareNote": { "type": "string", "maxLength": 2000 },
+        "plusOneBy": { "type": "array" },
+        "plusOneCount": { "type": "number" },
+        "commentsCount": { "type": "number" },
+        "reshareCount": { "type": "number" },
+        "commentsLocked": { "type": "boolean" },
+        "resharesDisabled": { "type": "boolean" },
+        "isPinned": { "type": "boolean" },
+        "language": { "type": "string", "maxLength": 16 },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["authorId", "authorName", "content", "visibility", "allowedUserIds", "plusOneBy", "plusOneCount", "commentsCount", "reshareCount", "createdAt"]
+    },
+    "Comment": {
+      "title": "Post Comment",
+      "description": "Flat chronological comment attached to a post with denormalized parent ACL fields for query-safe list rules.",
+      "type": "object",
+      "properties": {
+        "postId": { "type": "string", "maxLength": 128 },
+        "postVisibility": { "type": "string", "enum": ["public", "circles", "community", "collection"] },
+        "postAuthorId": { "type": "string", "maxLength": 128 },
+        "postAllowedUserIds": { "type": "array" },
+        "authorId": { "type": "string", "maxLength": 128 },
+        "authorName": { "type": "string", "maxLength": 100 },
+        "authorAvatar": { "type": "string", "maxLength": 200000 },
+        "authorVerified": { "type": "boolean" },
+        "text": { "type": "string", "maxLength": 4000 },
+        "plusOneBy": { "type": "array" },
+        "plusOneCount": { "type": "number" },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["postId", "postVisibility", "postAuthorId", "postAllowedUserIds", "authorId", "authorName", "text", "plusOneBy", "plusOneCount", "createdAt"]
+    },
+    "Community": {
+      "title": "Community",
+      "description": "Interest-based Google+ Community with categories, moderators, and members.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "maxLength": 100 },
+        "tagline": { "type": "string", "maxLength": 200 },
+        "description": { "type": "string", "maxLength": 4000 },
+        "coverURL": { "type": "string", "maxLength": 200000 },
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "moderatorIds": { "type": "array" },
+        "memberIds": { "type": "array" },
+        "memberCount": { "type": "number" },
+        "categories": { "type": "array" },
+        "isPublic": { "type": "boolean" },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["name", "ownerId", "isPublic", "createdAt"]
+    },
+    "Collection": {
+      "title": "Collection",
+      "description": "Curated topic stream with accent theming and followers.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "maxLength": 100 },
+        "tagline": { "type": "string", "maxLength": 200 },
+        "coverURL": { "type": "string", "maxLength": 200000 },
+        "accentColor": { "type": "string", "pattern": "^#[0-9a-fA-F]{6}$" },
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "ownerName": { "type": "string", "maxLength": 100 },
+        "followerIds": { "type": "array" },
+        "followerCount": { "type": "number" },
+        "isPublic": { "type": "boolean" },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["name", "ownerId", "accentColor", "isPublic", "createdAt"]
+    },
+    "Event": {
+      "title": "Event",
+      "description": "Google+ Event with animated theme header, RSVP lists, and live Party Mode photo roll.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "maxLength": 140 },
+        "description": { "type": "string", "maxLength": 4000 },
+        "theme": { "type": "string", "maxLength": 40 },
+        "coverURL": { "type": "string", "maxLength": 200000 },
+        "locationName": { "type": "string", "maxLength": 200 },
+        "locationAddress": { "type": "string", "maxLength": 300 },
+        "startTime": { "type": "string" },
+        "endTime": { "type": "string" },
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "ownerName": { "type": "string", "maxLength": 100 },
+        "goingIds": { "type": "array" },
+        "maybeIds": { "type": "array" },
+        "noIds": { "type": "array" },
+        "invitedEmails": { "type": "array", "description": "Forced empty by rules on shared Event docs to prevent PII leak" },
+        "partyModeActive": { "type": "boolean" },
+        "partyPhotos": { "type": "array", "description": "Append-only PartyPhoto items with url <= 200000 chars (max 8)" },
+        "isPublic": { "type": "boolean" },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["title", "ownerId", "startTime", "goingIds", "maybeIds", "noIds", "invitedEmails", "partyPhotos", "isPublic", "createdAt"]
+    },
+    "Page": {
+      "title": "Brand Page",
+      "description": "Google+ Brand or Organization Page supporting identity switching and badge embeds.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "maxLength": 100 },
+        "category": { "type": "string", "maxLength": 80 },
+        "tagline": { "type": "string", "maxLength": 200 },
+        "about": { "type": "string", "maxLength": 4000 },
+        "avatarURL": { "type": "string", "maxLength": 200000 },
+        "coverURL": { "type": "string", "maxLength": 200000 },
+        "website": { "type": "string", "maxLength": 2048 },
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "followerIds": { "type": "array" },
+        "followerCount": { "type": "number" },
+        "plusOneBy": { "type": "array" },
+        "plusOneCount": { "type": "number" },
+        "verified": { "type": "boolean" },
+        "isPublic": { "type": "boolean" },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["name", "category", "ownerId", "isPublic", "createdAt"]
+    },
+    "Photo": {
+      "title": "Photo",
+      "description": "Album photo with non-destructive edit metadata and Auto Awesome attribution.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "ownerName": { "type": "string", "maxLength": 100 },
+        "albumName": { "type": "string", "maxLength": 120 },
+        "caption": { "type": "string", "maxLength": 500 },
+        "dataUrl": { "type": "string", "maxLength": 200000 },
+        "originalFilter": { "type": "string", "maxLength": 80 },
+        "enhancements": { "type": "object" },
+        "isAutoAwesome": { "type": "boolean" },
+        "autoAwesomeType": { "type": "string", "maxLength": 40 },
+        "eventId": { "type": "string", "maxLength": 128 },
+        "isPublic": { "type": "boolean" },
+        "plusOneBy": { "type": "array" },
+        "plusOneCount": { "type": "number" },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["ownerId", "ownerName", "albumName", "dataUrl", "isPublic", "createdAt"]
+    },
+    "LocalReview": {
+      "title": "Local Zagat Review",
+      "description": "Google+ Local review with 0-30 Zagat Food, Decor, and Service ratings.",
+      "type": "object",
+      "properties": {
+        "placeId": { "type": "string", "maxLength": 256 },
+        "placeName": { "type": "string", "maxLength": 200 },
+        "placeAddress": { "type": "string", "maxLength": 400 },
+        "lat": { "type": "number" },
+        "lng": { "type": "number" },
+        "authorId": { "type": "string", "maxLength": 128 },
+        "authorName": { "type": "string", "maxLength": 100 },
+        "authorAvatar": { "type": "string", "maxLength": 200000 },
+        "foodScore": { "type": "number" },
+        "decorScore": { "type": "number" },
+        "serviceScore": { "type": "number" },
+        "costTier": { "type": "number" },
+        "quoteSummary": { "type": "string", "maxLength": 200 },
+        "reviewText": { "type": "string", "maxLength": 4000 },
+        "photoUrl": { "type": "string", "maxLength": 200000 },
+        "isPublic": { "type": "boolean" },
+        "plusOneBy": { "type": "array" },
+        "plusOneCount": { "type": "number" },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["placeId", "placeName", "authorId", "authorName", "foodScore", "decorScore", "serviceScore", "reviewText", "isPublic", "createdAt"]
+    },
+    "HangoutRoom": {
+      "title": "Hangout Room",
+      "description": "Live Hangout or Hangout On Air room with lower-third banner, Q&A, and props.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 160 },
+        "title": { "type": "string", "maxLength": 140 },
+        "hostId": { "type": "string", "maxLength": 128 },
+        "hostName": { "type": "string", "maxLength": 100 },
+        "hostAvatar": { "type": "string", "maxLength": 200000 },
+        "isOnAir": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["live", "open", "scheduled", "ended"] },
+        "participantIds": { "type": "array" },
+        "lowerThirdText": { "type": "string", "maxLength": 160 },
+        "activeProp": { "type": "string", "maxLength": 40 },
+        "spectatorQA": { "type": "array", "description": "Spectator Q&A items (max 10; viewer append-only, upvotes and host answered toggles via server API)" },
+        "applauseCount": { "type": "number" },
+        "isPublic": { "type": "boolean" },
+        "circleId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["title", "hostId", "hostName", "isOnAir", "status", "participantIds", "isPublic", "createdAt"]
+    },
+    "HangoutMessage": {
+      "title": "Hangout / Huddle Message",
+      "description": "Chat message inside a Hangout room.",
+      "type": "object",
+      "properties": {
+        "senderId": { "type": "string", "maxLength": 128 },
+        "senderName": { "type": "string", "maxLength": 100 },
+        "senderAvatar": { "type": "string", "maxLength": 200000 },
+        "text": { "type": "string", "maxLength": 2000 },
+        "photoUrl": { "type": "string", "maxLength": 200000 },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["senderId", "senderName", "text", "createdAt"]
+    },
+    "HangoutSignal": {
+      "title": "Hangout WebRTC Signal",
+      "description": "Peer signaling message for WebRTC media negotiation.",
+      "type": "object",
+      "properties": {
+        "fromUid": { "type": "string", "maxLength": 128 },
+        "toUid": { "type": "string", "maxLength": 128 },
+        "type": { "type": "string", "enum": ["offer", "answer", "candidate", "join", "leave"] },
+        "payload": { "type": "string", "maxLength": 32000 },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["fromUid", "toUid", "type", "payload", "createdAt"]
+    },
+    "GameScore": {
+      "title": "Arcade Game Score",
+      "description": "Server-validated leaderboard entry for Google+ Games.",
+      "type": "object",
+      "properties": {
+        "gameId": { "type": "string", "enum": ["plus-birds", "circle-gems", "plus-invaders"] },
+        "userId": { "type": "string", "maxLength": 128 },
+        "userName": { "type": "string", "maxLength": 100 },
+        "userAvatar": { "type": "string", "maxLength": 200000 },
+        "score": { "type": "number" },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["gameId", "userId", "userName", "score", "createdAt"]
+    },
+    "Notification": {
+      "title": "Mr. Jingles Notification",
+      "description": "Social or game notification scoped to a recipient user.",
+      "type": "object",
+      "properties": {
+        "recipientId": { "type": "string", "maxLength": 128 },
+        "actorId": { "type": "string", "maxLength": 128 },
+        "actorName": { "type": "string", "maxLength": 100 },
+        "actorAvatar": { "type": "string", "maxLength": 200000 },
+        "category": { "type": "string", "enum": ["social", "game"] },
+        "type": { "type": "string", "maxLength": 60 },
+        "message": { "type": "string", "maxLength": 500 },
+        "targetPath": { "type": "string", "maxLength": 240 },
+        "read": { "type": "boolean" },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["recipientId", "actorId", "actorName", "category", "type", "message", "targetPath", "read", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{uid}": { "schema": "UserProfile", "description": "Public PII-free profiles and mirrored Brand Pages" },
+    "/users_private/{uid}": { "schema": "UserPrivate", "description": "Private user settings, email, Circles graph, visitors" },
+    "/posts/{postId}": { "schema": "Post", "description": "Stream posts across public, circles, communities, collections, and Ripples reshares" },
+    "/comments/{commentId}": { "schema": "Comment", "description": "Flat post comments" },
+    "/communities/{communityId}": { "schema": "Community", "description": "Google+ Communities" },
+    "/collections/{collectionId}": { "schema": "Collection", "description": "Google+ Collections" },
+    "/events/{eventId}": { "schema": "Event", "description": "Google+ Events with Party Mode photos" },
+    "/pages/{pageId}": { "schema": "Page", "description": "Google+ Brand Pages" },
+    "/photos/{photoId}": { "schema": "Photo", "description": "Photo albums and Auto Awesome edits" },
+    "/local_reviews/{reviewId}": { "schema": "LocalReview", "description": "Zagat-scored Local place reviews" },
+    "/hangout_rooms/{roomId}": { "schema": "HangoutRoom", "description": "Hangouts and Hangouts On Air rooms" },
+    "/hangout_rooms/{roomId}/messages/{messageId}": { "schema": "HangoutMessage", "description": "Hangout and Huddle messages" },
+    "/hangout_rooms/{roomId}/signals/{signalId}": { "schema": "HangoutSignal", "description": "Hangout WebRTC signaling records" },
+    "/game_scores/{scoreId}": { "schema": "GameScore", "description": "Server-validated Google+ Games leaderboards (read-only to clients)" },
+    "/notifications/{notificationId}": { "schema": "Notification", "description": "Recipient-scoped Mr. Jingles notifications" }
+  }
+}
