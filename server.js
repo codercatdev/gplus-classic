@@ -1311,120 +1311,74 @@ async function fetchAllDocs(collectionRef) {
   return all;
 }
 
-async function migrateExistingSeedDocs() {
-  const sentinelRef = db.collection('_meta').doc('migrations');
-  const sentinelSnap = await sentinelRef.get();
-  if (sentinelSnap.exists && sentinelSnap.data()?.seedAclV2Done === true) {
-    return;
+const SEEDED_FOLLOWER_BASELINES = new Map([
+  ['u-vic', 4820],
+  ['u-bradley', 3190],
+  ['u-linus', 8940],
+  ['u-leo', 6410],
+  ['u-shatner', 5230],
+  ['u-larry', 11200],
+  ['u-sergey', 9810],
+]);
+
+async function reconcileFollowersCounts(targetUids = null) {
+  let targetSet = null;
+  if (Array.isArray(targetUids)) {
+    const cleaned = Array.from(
+      new Set(
+        targetUids
+          .map((id) => (typeof id === 'string' ? id.trim() : ''))
+          .filter((id) => id.length > 0 && id.length <= 128 && !id.includes('/'))
+      )
+    );
+    if (cleaned.length === 0) return {};
+    targetSet = new Set(cleaned);
   }
 
-  const collectionsToClean = [
-    'posts',
-    'comments',
-    'communities',
-    'collections',
-    'events',
-    'pages',
-    'photos',
-    'local_reviews',
-    'hangout_rooms',
-  ];
+  const privDocs = await fetchAllDocs(db.collection('users_private'));
+  const realCounts = new Map();
 
+  for (const privDoc of privDocs) {
+    const ownerUid = privDoc.id;
+    const circles = Array.isArray(privDoc.data()?.circles) ? privDoc.data().circles : [];
+    const followedByOwner = new Set();
+    for (const circle of circles) {
+      if (!circle || !Array.isArray(circle.memberIds)) continue;
+      for (const memberId of circle.memberIds) {
+        if (typeof memberId === 'string' && memberId && memberId !== ownerUid) {
+          followedByOwner.add(memberId);
+        }
+      }
+    }
+    for (const memberUid of followedByOwner) {
+      if (!targetSet || targetSet.has(memberUid)) {
+        realCounts.set(memberUid, (realCounts.get(memberUid) || 0) + 1);
+      }
+    }
+  }
+
+  const userSnaps = targetSet
+    ? (await Promise.all(Array.from(targetSet).map((uid) => db.collection('users').doc(uid).get()))).filter(
+        (snap) => snap.exists
+      )
+    : await fetchAllDocs(db.collection('users'));
+
+  const now = new Date().toISOString();
   const pendingUpdates = [];
-  const postAclMap = new Map();
+  const counts = {};
 
-  for (const colName of collectionsToClean) {
-    const docs = await fetchAllDocs(db.collection(colName));
-    if (colName === 'posts') {
-      for (const docSnap of docs) {
-        const d = docSnap.data() || {};
-        postAclMap.set(docSnap.id, {
-          visibility: typeof d.visibility === 'string' ? d.visibility : 'circles',
-          authorId: typeof d.authorId === 'string' ? d.authorId : '',
-          allowedUserIds: Array.isArray(d.allowedUserIds) ? d.allowedUserIds : [],
-        });
-      }
-    }
-
-    for (const docSnap of docs) {
-      const d = docSnap.data() || {};
-      const patch = {};
-      let needsUpdate = false;
-
-      if (Object.prototype.hasOwnProperty.call(d, 'id')) {
-        patch.id = FieldValue.delete();
-        needsUpdate = true;
-      }
-
-      if (colName === 'posts') {
-        if (!Array.isArray(d.allowedUserIds)) {
-          patch.allowedUserIds = [];
-          needsUpdate = true;
-        }
-      }
-
-      if (colName === 'events') {
-        for (const listField of ['goingIds', 'maybeIds', 'noIds', 'invitedEmails', 'partyPhotos']) {
-          if (!Array.isArray(d[listField])) {
-            patch[listField] = [];
-            needsUpdate = true;
-          }
-        }
-      }
-
-      if (colName === 'hangout_rooms') {
-        if (!Array.isArray(d.participantIds)) {
-          patch.participantIds = [];
-          needsUpdate = true;
-        }
-      }
-
-      if (colName === 'comments') {
-        let parent = d.postId ? postAclMap.get(d.postId) : undefined;
-        if (!parent && typeof d.postId === 'string' && d.postId && !d.postId.includes('/')) {
-          const parentSnap = await db.collection('posts').doc(d.postId).get();
-          if (parentSnap.exists) {
-            const pd = parentSnap.data() || {};
-            parent = {
-              visibility: typeof pd.visibility === 'string' ? pd.visibility : 'circles',
-              authorId: typeof pd.authorId === 'string' ? pd.authorId : '',
-              allowedUserIds: Array.isArray(pd.allowedUserIds) ? pd.allowedUserIds : [],
-            };
-          } else {
-            parent = null;
-          }
-          postAclMap.set(d.postId, parent);
-        }
-
-        if (!('postVisibility' in d) || typeof d.postVisibility !== 'string') {
-          patch.postVisibility = parent?.visibility || 'circles';
-          needsUpdate = true;
-        }
-        if (!('postAuthorId' in d) || typeof d.postAuthorId !== 'string' || !d.postAuthorId) {
-          patch.postAuthorId = parent?.authorId || d.authorId || '';
-          needsUpdate = true;
-        }
-        if (!('postAllowedUserIds' in d) || !Array.isArray(d.postAllowedUserIds)) {
-          patch.postAllowedUserIds = parent?.allowedUserIds || [];
-          needsUpdate = true;
-        }
-      }
-
-      if (needsUpdate) {
-        pendingUpdates.push({ ref: docSnap.ref, patch });
-      }
-    }
-
-    if (colName === 'hangout_rooms') {
-      for (const roomSnap of docs) {
-        const msgDocs = await fetchAllDocs(roomSnap.ref.collection('messages'));
-        for (const mDoc of msgDocs) {
-          const md = mDoc.data() || {};
-          if (Object.prototype.hasOwnProperty.call(md, 'id')) {
-            pendingUpdates.push({ ref: mDoc.ref, patch: { id: FieldValue.delete() } });
-          }
-        }
-      }
+  for (const userSnap of userSnaps) {
+    const uid = userSnap.id;
+    const baseCount = SEEDED_FOLLOWER_BASELINES.get(uid) || 0;
+    const nextCount = baseCount + (realCounts.get(uid) || 0);
+    const currentCount =
+      typeof userSnap.data()?.followersCount === 'number' ? userSnap.data().followersCount : 0;
+    counts[uid] = nextCount;
+    if (currentCount !== nextCount) {
+      pendingUpdates.push({
+        ref: userSnap.ref,
+        patch: { followersCount: nextCount, updatedAt: now },
+      });
     }
   }
 
@@ -1437,10 +1391,148 @@ async function migrateExistingSeedDocs() {
     await batch.commit();
   }
 
-  await sentinelRef.set({ seedAclV2Done: true, updatedAt: new Date().toISOString() }, { merge: true });
+  return counts;
+}
 
-  if (pendingUpdates.length > 0) {
-    console.log(`Migrated ${pendingUpdates.length} documents (stripped stray id / backfilled ACL & list fields).`);
+async function migrateExistingSeedDocs() {
+  const sentinelRef = db.collection('_meta').doc('migrations');
+  const sentinelSnap = await sentinelRef.get();
+  const sentinelData = sentinelSnap.exists ? sentinelSnap.data() || {} : {};
+  if (sentinelData.seedAclV2Done === true && sentinelData.followersSyncV1Done === true) {
+    return;
+  }
+
+  if (sentinelData.seedAclV2Done !== true) {
+    const collectionsToClean = [
+      'posts',
+      'comments',
+      'communities',
+      'collections',
+      'events',
+      'pages',
+      'photos',
+      'local_reviews',
+      'hangout_rooms',
+    ];
+
+    const pendingUpdates = [];
+    const postAclMap = new Map();
+
+    for (const colName of collectionsToClean) {
+      const docs = await fetchAllDocs(db.collection(colName));
+      if (colName === 'posts') {
+        for (const docSnap of docs) {
+          const d = docSnap.data() || {};
+          postAclMap.set(docSnap.id, {
+            visibility: typeof d.visibility === 'string' ? d.visibility : 'circles',
+            authorId: typeof d.authorId === 'string' ? d.authorId : '',
+            allowedUserIds: Array.isArray(d.allowedUserIds) ? d.allowedUserIds : [],
+          });
+        }
+      }
+
+      for (const docSnap of docs) {
+        const d = docSnap.data() || {};
+        const patch = {};
+        let needsUpdate = false;
+
+        if (Object.prototype.hasOwnProperty.call(d, 'id')) {
+          patch.id = FieldValue.delete();
+          needsUpdate = true;
+        }
+
+        if (colName === 'posts') {
+          if (!Array.isArray(d.allowedUserIds)) {
+            patch.allowedUserIds = [];
+            needsUpdate = true;
+          }
+        }
+
+        if (colName === 'events') {
+          for (const listField of ['goingIds', 'maybeIds', 'noIds', 'invitedEmails', 'partyPhotos']) {
+            if (!Array.isArray(d[listField])) {
+              patch[listField] = [];
+              needsUpdate = true;
+            }
+          }
+        }
+
+        if (colName === 'hangout_rooms') {
+          if (!Array.isArray(d.participantIds)) {
+            patch.participantIds = [];
+            needsUpdate = true;
+          }
+        }
+
+        if (colName === 'comments') {
+          let parent = d.postId ? postAclMap.get(d.postId) : undefined;
+          if (!parent && typeof d.postId === 'string' && d.postId && !d.postId.includes('/')) {
+            const parentSnap = await db.collection('posts').doc(d.postId).get();
+            if (parentSnap.exists) {
+              const pd = parentSnap.data() || {};
+              parent = {
+                visibility: typeof pd.visibility === 'string' ? pd.visibility : 'circles',
+                authorId: typeof pd.authorId === 'string' ? pd.authorId : '',
+                allowedUserIds: Array.isArray(pd.allowedUserIds) ? pd.allowedUserIds : [],
+              };
+            } else {
+              parent = null;
+            }
+            postAclMap.set(d.postId, parent);
+          }
+
+          if (!('postVisibility' in d) || typeof d.postVisibility !== 'string') {
+            patch.postVisibility = parent?.visibility || 'circles';
+            needsUpdate = true;
+          }
+          if (!('postAuthorId' in d) || typeof d.postAuthorId !== 'string' || !d.postAuthorId) {
+            patch.postAuthorId = parent?.authorId || d.authorId || '';
+            needsUpdate = true;
+          }
+          if (!('postAllowedUserIds' in d) || !Array.isArray(d.postAllowedUserIds)) {
+            patch.postAllowedUserIds = parent?.allowedUserIds || [];
+            needsUpdate = true;
+          }
+        }
+
+        if (needsUpdate) {
+          pendingUpdates.push({ ref: docSnap.ref, patch });
+        }
+      }
+
+      if (colName === 'hangout_rooms') {
+        for (const roomSnap of docs) {
+          const msgDocs = await fetchAllDocs(roomSnap.ref.collection('messages'));
+          for (const mDoc of msgDocs) {
+            const md = mDoc.data() || {};
+            if (Object.prototype.hasOwnProperty.call(md, 'id')) {
+              pendingUpdates.push({ ref: mDoc.ref, patch: { id: FieldValue.delete() } });
+            }
+          }
+        }
+      }
+    }
+
+    for (let i = 0; i < pendingUpdates.length; i += 400) {
+      const chunk = pendingUpdates.slice(i, i + 400);
+      const batch = db.batch();
+      for (const item of chunk) {
+        batch.update(item.ref, item.patch);
+      }
+      await batch.commit();
+    }
+
+    await sentinelRef.set({ seedAclV2Done: true, updatedAt: new Date().toISOString() }, { merge: true });
+
+    if (pendingUpdates.length > 0) {
+      console.log(`Migrated ${pendingUpdates.length} documents (stripped stray id / backfilled ACL & list fields).`);
+    }
+  }
+
+  if (sentinelData.followersSyncV1Done !== true) {
+    const counts = await reconcileFollowersCounts(null);
+    await sentinelRef.set({ followersSyncV1Done: true, updatedAt: new Date().toISOString() }, { merge: true });
+    console.log(`Reconciled followersCount for ${Object.keys(counts).length} user profiles.`);
   }
 }
 
@@ -1478,6 +1570,7 @@ async function ensureSeeded() {
     for (const lr of localReviews) batch.set(db.collection('local_reviews').doc(lr.id), stripId(lr));
     batch.set(db.collection('_meta').doc('migrations'), {
       seedAclV2Done: true,
+      followersSyncV1Done: true,
       updatedAt: new Date().toISOString(),
     });
 
@@ -1797,6 +1890,37 @@ app.post('/api/counters/sync', async (req, res) => {
   } catch (err) {
     console.error('POST /api/counters/sync failed:', err);
     return res.status(500).json({ error: 'Failed to sync counter.' });
+  }
+});
+
+app.post('/api/circles/sync-followers', async (req, res) => {
+  const caller = await requireAuth(req, res);
+  if (!caller) return;
+
+  const rawList = Array.isArray(req.body?.targetUids)
+    ? req.body.targetUids
+    : typeof req.body?.targetUid === 'string'
+      ? [req.body.targetUid]
+      : [];
+
+  const targetUids = Array.from(
+    new Set(
+      rawList
+        .map((id) => (typeof id === 'string' ? id.trim() : ''))
+        .filter((id) => id.length > 0 && id.length <= 128 && !id.includes('/'))
+    )
+  ).slice(0, 100);
+
+  if (targetUids.length === 0) {
+    return res.status(400).json({ error: 'At least one valid targetUid is required.' });
+  }
+
+  try {
+    const counts = await reconcileFollowersCounts(targetUids);
+    return res.status(200).json({ ok: true, counts });
+  } catch (err) {
+    console.error('POST /api/circles/sync-followers failed:', err);
+    return res.status(500).json({ error: 'Failed to sync followers count.' });
   }
 });
 
@@ -2469,7 +2593,12 @@ app.use((err, _req, res, _next) => {
 const portArg = process.argv.find((a) => a.startsWith('--port='))?.split('=')[1];
 const port = Number(process.env.PORT || portArg) || 8080;
 const host = process.env.K_SERVICE ? '0.0.0.0' : '127.0.0.1';
-const server = app.listen(port, host, () => console.log(`Server listening on http://localhost:${port}`));
+const server = app.listen(port, host, () => {
+  console.log(`Server listening on http://localhost:${port}`);
+  void ensureSeeded().catch((err) => {
+    console.error('Startup seed/migration failed:', err);
+  });
+});
 
 process.on('unhandledRejection', (reason) => {
   console.error('Unhandled promise rejection:', reason);

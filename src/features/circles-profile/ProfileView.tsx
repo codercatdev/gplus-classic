@@ -385,6 +385,7 @@ export function ProfileView() {
     async (circleId: string, memberId: string) => {
       const signedUser = await ensureSignedIn();
       if (!signedUser) return;
+      if (memberId === signedUser.uid) return;
       const target = circles.find((c) => c.id === circleId);
       if (!target) return;
       const alreadyIn = target.memberIds.includes(memberId);
@@ -428,6 +429,16 @@ export function ProfileView() {
             ? `Removed ${profile?.displayName || 'person'} from ${target.name}.`
             : `Added ${profile?.displayName || 'person'} to ${target.name}.`
         );
+        void authedPost('/api/circles/sync-followers', { targetUids: [memberId] })
+          .then((res: unknown) => {
+            const counts = (res as { counts?: Record<string, number> } | null)?.counts;
+            if (counts && typeof counts[memberId] === 'number') {
+              setFetchedProfile((prev) =>
+                prev && prev.uid === memberId ? { ...prev, followersCount: counts[memberId] } : prev
+              );
+            }
+          })
+          .catch(() => {});
         if (!alreadyIn && memberId !== signedUser.uid) {
           void authedPost('/api/notifications/emit', {
             recipientId: memberId,
@@ -741,11 +752,13 @@ export function ProfileView() {
               </p>
               <div className="cp-profile-meta-row">
                 <span>
-                  <strong>{formatCount(profile.followersCount)}</strong> followers
+                  <strong>{formatCount(profile.followersCount)}</strong>{' '}
+                  {profile.followersCount === 1 ? 'follower' : 'followers'}
                 </span>
                 <span aria-hidden="true">·</span>
                 <span>
-                  <strong>{formatCount(profile.viewsCount)}</strong> profile views
+                  <strong>{formatCount(profile.viewsCount)}</strong>{' '}
+                  {profile.viewsCount === 1 ? 'profile view' : 'profile views'}
                 </span>
                 {profile.vanityUrl && (
                   <>

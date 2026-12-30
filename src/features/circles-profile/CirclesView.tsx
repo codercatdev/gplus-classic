@@ -227,8 +227,20 @@ export function CirclesView() {
     [authedPost, user]
   );
 
+  const syncFollowers = useCallback(
+    (targetUids: string[]) => {
+      const unique = Array.from(new Set(targetUids.filter(Boolean)));
+      if (unique.length === 0) return;
+      void authedPost('/api/circles/sync-followers', { targetUids: unique }).catch(() => {
+        // Non-blocking follower count sync
+      });
+    },
+    [authedPost]
+  );
+
   const handleToggleMembership = useCallback(
     async (circleId: string, memberId: string) => {
+      if (user && memberId === user.uid) return;
       const target = circles.find((c) => c.id === circleId);
       if (!target) return;
       const alreadyIn = target.memberIds.includes(memberId);
@@ -250,16 +262,18 @@ export function CirclesView() {
       );
       if (ok) {
         triggerPulse(circleId);
+        syncFollowers([memberId]);
         if (!alreadyIn) {
           emitCircleAddNotification(memberId, circleId);
         }
       }
     },
-    [circles, emitCircleAddNotification, persistCircles, triggerPulse, userMap]
+    [circles, emitCircleAddNotification, persistCircles, syncFollowers, triggerPulse, user, userMap]
   );
 
   const handleAddMemberToCircle = useCallback(
     async (circleId: string, memberId: string) => {
+      if (user && memberId === user.uid) return;
       const target = circles.find((c) => c.id === circleId);
       if (!target) return;
       const personName = userMap.get(memberId)?.displayName || 'this person';
@@ -275,10 +289,11 @@ export function CirclesView() {
       const ok = await persistCircles(nextCircles, `Added ${personName} to ${target.name}.`);
       if (ok) {
         triggerPulse(circleId);
+        syncFollowers([memberId]);
         emitCircleAddNotification(memberId, circleId);
       }
     },
-    [circles, emitCircleAddNotification, persistCircles, showToast, triggerPulse, userMap]
+    [circles, emitCircleAddNotification, persistCircles, showToast, syncFollowers, triggerPulse, user, userMap]
   );
 
   const handleDragStart = (e: DragEvent<HTMLElement>, uid: string) => {
@@ -346,7 +361,10 @@ export function CirclesView() {
     let nextCircles: Circle[];
     let msg: string;
     let createdCircleId: string | null = null;
-    const seededMemberId = editorMode === 'create' ? draftInitialMemberId : null;
+    const seededMemberId =
+      editorMode === 'create' && draftInitialMemberId && draftInitialMemberId !== user?.uid
+        ? draftInitialMemberId
+        : null;
     if (editorMode === 'create') {
       const newCircle: Circle = {
         id: slugifyCircleId(trimmedName),
@@ -377,6 +395,7 @@ export function CirclesView() {
     const ok = await persistCircles(nextCircles, msg);
     if (ok) {
       if (seededMemberId && createdCircleId) {
+        syncFollowers([seededMemberId]);
         emitCircleAddNotification(seededMemberId, createdCircleId);
       }
       editorDialogRef.current?.close();
@@ -388,9 +407,11 @@ export function CirclesView() {
   const handleConfirmDelete = async () => {
     if (!confirmDeleteCircle) return;
     const removedName = confirmDeleteCircle.name;
+    const affectedMemberIds = [...confirmDeleteCircle.memberIds];
     const nextCircles = circles.filter((c) => c.id !== confirmDeleteCircle.id);
     const ok = await persistCircles(nextCircles, `Deleted "${removedName}" circle.`);
     if (ok) {
+      syncFollowers(affectedMemberIds);
       if (filterCircleId === confirmDeleteCircle.id) setFilterCircleId('all');
       setConfirmDeleteCircleId(null);
       setInspectCircleId(null);
